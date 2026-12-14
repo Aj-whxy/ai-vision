@@ -25,7 +25,9 @@ SEMANTICS_VERSION = 1
 def projection_context(prices=None):
     if prices is None:
         prices = getattr(settings, "AIVISION_MODEL_PRICES", [])
-    data = {"semantics": "native-trace-summary-v24-mixed-reported-cost", "prices": prices}
+    # Previously truncated previews can lose the attachment descriptor needed
+    # for redaction. Regenerate them from source before they can be reused.
+    data = {"semantics": "native-trace-summary-v25-content-visibility", "prices": prices}
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -100,9 +102,12 @@ def fold_scene_equality(params, filters):
 
 
 def _prepared_params(query):
+    from ..content import parse_content_filter
+
     params = normalized_agent_params(query.query_params)
     validate_params(params)
-    if params.get("purpose") == "diagnosis_input" or params.get("entry_only") or requests_input_evidence(params):
+    if (params.get("purpose") == "diagnosis_input" or params.get("entry_only")
+            or requests_input_evidence(params) or parse_content_filter(params).active):
         return None
     if params.get("trace_id") and params.get("traceId") and params["trace_id"] != params["traceId"]:
         # Canonical aliases are independent AND predicates; the wire can carry
@@ -294,7 +299,7 @@ def facet_result(page):
     if "windowTotalItems" not in page["meta"]:
         return None
     meta = {**page["meta"], "totalItems": page["meta"]["windowTotalItems"], "supported": True}
-    for key in ("page", "limit", "totalPages", "ioPreviewComplete"):
+    for key in ("page", "limit", "totalPages", "ioPreviewComplete", "matchedContentSources"):
         meta.pop(key, None)
     return {"data": page["facets"], "meta": meta}
 

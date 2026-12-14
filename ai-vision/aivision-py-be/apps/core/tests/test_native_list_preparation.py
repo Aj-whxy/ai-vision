@@ -140,6 +140,49 @@ class PreparedListTests(SimpleTestCase):
         self.client.post.side_effect = prepare
         self.client.get.side_effect = get
 
+    def test_content_visibility_binds_pages_and_facet_witness_without_exposing_sources_in_facets(self):
+        self.client._native_performance_capabilities = {'prepared_content_sources': True}
+        mcp = {'topic': 'mcp', 'spanId': 'ca', 'spanStartNs': '1790980000000000123', 'sourceRevision': '41'}
+        pdf = {**mcp, 'topic': 'pdf', 'spanId': 'be', 'direction': 'output'}
+        params = {**self.query.query_params, 'content_types': 'pdf,mcp', 'content_mode': 'any',
+                  'content_direction': 'output', 'fields': ['name']}
+        for allowed, sources in [(False, [mcp]), (True, [pdf, mcp])]:
+            query = TraceListQuery(self.space, None, params, allow_sensitive_media=allowed)
+            self.ready_storage(lambda p: p['data'][0].update(_matchedContentSources=sources))
+            with patch.object(self.provider, '_query_traces_legacy', side_effect=AssertionError('raw read')):
+                page = self.provider.query_traces(query)
+                facets = self.provider.list_facets(query)
+            bodies = [call.kwargs['payload'] for call in self.client.post.call_args_list[-2:]]
+            self.assertEqual(bodies[0], bodies[1])
+            self.assertIs(bodies[0]['query_spec']['_allow_sensitive_media'], allowed)
+            self.assertNotIn('trace_id', page['data'][0])
+            self.assertEqual(page['data'][0]['matchedContentTypes'], [item['topic'] for item in sources])
+            self.assertEqual(page['meta']['matchedContentSources'], {'trace-0001': sources})
+            self.assertNotIn('matchedContentSources', facets['meta'])
+            self.assertNotIn('_allow_sensitive_media', json.dumps(page))
+            self.assertEqual(facets['data'], page['facets'])
+
+    def test_old_storage_and_client_supplied_permissions_cannot_enqueue_content_work(self):
+        params = {**self.query.query_params, 'content_types': 'pdf'}
+        for extra, code in [({}, 3040), ({'_allow_sensitive_media': True}, 3027)]:
+            with self.assertRaises(TraceQueryServiceError) as error:
+                self.provider.query_traces(TraceListQuery(self.space, None, {**params, **extra}))
+            self.assertEqual(error.exception.code, code)
+        self.client.post.assert_not_called()
+
+    def test_invalid_or_hidden_content_source_is_not_complete(self):
+        self.client._native_performance_capabilities = {'prepared_content_sources': True}
+        mcp = {'topic': 'mcp', 'spanId': 'ab', 'spanStartNs': '1790980000000000000', 'sourceRevision': '41'}
+        pdf = {**mcp, 'topic': 'pdf', 'direction': 'input'}
+        query = TraceListQuery(self.space, None, {**self.query.query_params, 'content_types': 'pdf,mcp',
+                               'content_mode': 'any'}, allow_sensitive_media=False)
+        for sources in ([], [mcp, mcp], [pdf], [{**mcp, 'body': 'secret'}], [{**mcp, 'sourceRevision': 12}],
+                        [{**mcp, 'topic': 'skill'}], [{**mcp, 'spanId': '*'}]):
+            self.ready_storage(lambda p: p['data'][0].update(_matchedContentSources=sources))
+            with self.assertRaises(TraceQueryServiceError) as error:
+                self.provider.query_traces(query)
+            self.assertEqual(error.exception.code, 3035)
+
     def test_ready_page_projects_only_summary_and_preview(self):
         self.ready_storage()
         result = self.provider.query_traces(self.query)
@@ -284,6 +327,35 @@ class PreparedWorkerTests(SimpleTestCase):
         self.assertIsNotNone(function, 'background canonical preparation is missing')
         return function(self.snapshot, self.job, prices=[])
 
+    def test_prepared_content_finds_child_beyond_preview_and_respects_visibility(self):
+        root = self.detail['spans'][0]
+        root.update(span_id='aa', source_row_revision='42')
+        root['attributes'].update({'agentic.tool.type': 'mcp', 'gen_ai.input.messages': 'x' * 4096})
+        child = deepcopy(root)
+        child.update(span_id='bb', parent_span_id='aa', source_row_revision='43',
+                     attributes={'gen_ai.output.messages': {'files': [{'filename': 'private.pdf'}]}})
+        self.snapshot.update(spans=[root, child], span_count=2)
+        for allowed, topics in [(True, ['pdf', 'mcp']), (False, ['mcp'])]:
+            self.job['query_spec'] = {'content_types': 'pdf,mcp', 'content_direction': 'output',
+                                      'content_mode': 'any', '_allow_sensitive_media': allowed}
+            client = self.storage_client()
+            result = list_preparation.process_prepared_list_batch(client, space_id='space', prices=[])
+            self.assertEqual(result['published'], 1)
+            row = client.post.call_args.kwargs['payload']['rows'][0]['row']
+            self.assertNotIn('private.pdf', json.dumps(row))
+            sources = row['_matchedContentSources']
+            self.assertEqual([source['topic'] for source in sources], topics)
+            if allowed:
+                self.assertEqual(sources[0]['spanId'], 'bb')
+                self.assertEqual(sources[0]['direction'], 'output')
+                self.assertEqual(sources[0]['sourceRevision'], '43')
+        for bad in [None, 1, 'true']:
+            self.job['query_spec']['_allow_sensitive_media'] = bad
+            client = self.storage_client()
+            result = list_preparation.process_prepared_list_batch(client, space_id='space', prices=[])
+            self.assertEqual(result['failed'], 1)
+            self.assertEqual(client.post.call_args.kwargs['payload']['rows'], [])
+
     def test_full_content_after_two_megabytes_matches_without_io_in_summary(self):
         self.detail['spans'][0]['attributes']['gen_ai.input.messages'] = 'x' * (2 * 1024 * 1024) + 'needle'
         item = self.build()
@@ -376,6 +448,94 @@ class PreparedWorkerTests(SimpleTestCase):
         client.get.side_effect = get
         client.post.return_value = {'supported': True, 'published': True}
         return client
+
+    def content_batch(self, count):
+        self.job['query_spec'] = {'content_types': 'mcp', '_allow_sensitive_media': False}
+        client = self.storage_client()
+        client._projection_batch_sources = True
+        job = client.get('/list-work', params={})['job']
+        job['candidates'] = [{'trace_id': str(i), 'source_revision': 3} for i in range(count)]
+        requests = []
+
+        def get(path, *, params):
+            if path.endswith('/list-work'):
+                return {'supported': True, 'job': job, 'contract': list_preparation.CONTRACT}
+            self.assertTrue(path.endswith('/batch-snapshot'))
+            ids = json.loads(params['trace_ids'])
+            requests.append(ids)
+            spans = [dict(self.snapshot['spans'][0], trace_id=i, span_id='ab', source_row_revision='17',
+                          attributes={'agentic.tool.type': 'mcp'}) for i in ids]
+            return {'supported': True, 'contract': 'native-trace-source-batch-v1', 'data': [
+                dict(self.snapshot, trace_id=span['trace_id'], spans=[span]) for span in spans]}
+
+        client.get.side_effect = get
+        return client, requests
+
+    def test_content_batches_bound_reads_and_preserve_order_and_tail(self):
+        client, requests = self.content_batch(18)
+        result = list_preparation.process_prepared_list_batch(client, space_id='space', prices=[])
+        self.assertEqual(result['published'], 18)
+        self.assertEqual(list(map(len, requests)), [8, 8, 2])
+        rows = client.post.call_args.kwargs['payload']['rows']
+        self.assertEqual([row['trace_id'] for row in rows], [str(i) for i in range(18)])
+        for item in rows:
+            self.assertTrue(item['matches'])
+            self.assertEqual(item['row']['_matchedContentSources'][0]['topic'], 'mcp')
+            self.assertNotIn('spans', item)
+
+    def test_content_batch_is_released_before_independent_large_source_recovery(self):
+        client, requests = self.content_batch(2)
+        get = client.get.side_effect
+
+        def oversized(path, *, params):
+            result = get(path, params=params)
+            if path.endswith('/batch-snapshot') and len(result['data']) > 1:
+                result['data'][1] = {'supported': False, 'reason': 'source_snapshot_payload_limit', 'trace_id': '1'}
+            return result
+
+        client.get.side_effect = oversized
+        with patch('apps.core.trace_query.signoz.source_pages.read_source_pages',
+                   side_effect=AssertionError('large source recovery inside a small batch')):
+            result = list_preparation.process_prepared_list_batch(client, space_id='space', prices=[])
+        self.assertEqual(requests, [['0', '1'], ['0'], ['1']])
+        self.assertEqual(result['published'], 2)
+
+    def test_content_batch_failure_names_the_cross_space_source_only(self):
+        client, requests = self.content_batch(2)
+        get = client.get.side_effect
+
+        def foreign(path, *, params):
+            result = get(path, params=params)
+            if path.endswith('/batch-snapshot'):
+                for item in result['data']:
+                    if item['trace_id'] == '1':
+                        item['spans'][0]['resource_attributes'] = {'aivision.space.id': 'other-space'}
+            return result
+
+        client.get.side_effect = foreign
+        result = list_preparation.process_prepared_list_batch(client, space_id='space', prices=[])
+        self.assertEqual(result['failed'], 1)
+        receipt = client.post.call_args.kwargs['payload']
+        self.assertEqual(receipt['rows'], [])
+        self.assertEqual(receipt['failure']['trace_id'], '1')
+        self.assertEqual(requests, [['0', '1'], ['0'], ['1']])
+
+    def test_content_batch_does_not_publish_mismatched_or_stale_sources(self):
+        client, _ = self.content_batch(2)
+        get = client.get.side_effect
+
+        def stale(path, *, params):
+            result = get(path, params=params)
+            if path.endswith('/batch-snapshot'):
+                for item in result['data']:
+                    if item['trace_id'] == '1':
+                        item['source_revision'] += 1
+            return result
+
+        client.get.side_effect = stale
+        result = list_preparation.process_prepared_list_batch(client, space_id='space', prices=[])
+        self.assertEqual(result['conflicts'], 1)
+        client.post.assert_not_called()
 
     def test_worker_publishes_exact_match_without_retaining_source_in_payload(self):
         self.detail['spans'][0]['attributes']['gen_ai.input.messages'] = 'needle'

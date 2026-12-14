@@ -346,10 +346,11 @@ class ReadModelTests(SimpleTestCase):
             self.assertEqual(window.metrics({})["costCoverage"]["knownSubtotal"], "0.04")
         self.assertEqual(row["_pricingInventoryV1"][0]["values"]["knownSubtotal"], "40000000000")
 
-    def test_projection_context_rejects_summaries_with_old_usage(self):
+    def test_projection_context_rejects_summaries_with_old_usage_or_media_visibility(self):
         for context in (
             b'{"prices":[],"semantics":"native-trace-summary-v22-otel-skill-load-tags"}',
             b'{"prices":[],"semantics":"native-trace-summary-v23-model-operation-usage"}',
+            b'{"prices":[],"semantics":"native-trace-summary-v24-mixed-reported-cost"}',
         ):
             with self.subTest(context=context):
                 self.payload["meta"]["projection_context"] = hashlib.sha256(context).hexdigest()
