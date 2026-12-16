@@ -1009,8 +1009,10 @@
       "count": "全 {{count}} 個の診断器",
       "deleteTitle": "診断器の削除を確認",
       "deleteIrreversible": "削除すると元に戻せません。",
-      "deleteRemoveFromJobs": "{{count}} 個の診断タスクから「{{name}}」が削除されます。",
-      "deleteJobsAutoDisable": " ほかの診断器がなくなるタスクは、自動的に無効になります。",
+      "deleteRemoveFromJobs_one": "{{count}} 件の診断タスク（{{jobs}}）から「{{name}}」が削除されます。",
+      "deleteRemoveFromJobs_other": "{{count}} 件の診断タスク（{{jobs}}）から「{{name}}」が削除されます。",
+      "deleteJobsAutoDisable": "{{jobs}} は診断器がなくなるため、自動的に無効になります。",
+      "deleteImpactChanged": "影響を受けるタスクが変わりました。内容をもう一度確認してください。",
       "deleteConfirm": "「{{name}}」を削除しますか？",
       "confirmDelete": "削除を確定",
       "scenario": {
