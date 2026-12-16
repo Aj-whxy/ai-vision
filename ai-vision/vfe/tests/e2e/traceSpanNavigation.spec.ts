@@ -143,11 +143,15 @@ test("content shortcuts locate sources without a list filter and respect local n
     uiText("en-US", "traceContent.indexHidden")
   )
   await expect(panel).toHaveAttribute("data-span-id", "mcp")
+  const detail = page.getByTestId("native-trace-detail")
+  await detail.getByTestId("trace-assistant-open").click()
+  await expect(detail.getByTestId("trace-assistant")).toBeVisible()
   await index
     .getByRole("button", {
       name: uiText("en-US", "nativeSpanFilters.revealSelected"),
     })
     .click()
+  await expect(detail.getByTestId("trace-assistant")).toBeHidden()
   await expect(panel).toHaveAttribute("data-span-id", "report-first")
   await expect(row("report-first")).toBeVisible()
 
