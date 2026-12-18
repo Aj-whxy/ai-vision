@@ -836,6 +836,30 @@
         "test_execution": "変更後の検証",
         "rewrite_overlap": "繰り返し編集の手がかり"
       },
+      "llmExecution": {
+        "attributionFailed": "主診断は検証済み、原因分析は失敗",
+        "attributionErrors": {
+          "invalid_input": "原因分析の入力が不足しているか無効です。原因分析のプロンプトが参照するフィールドを確認してください。",
+          "invalid_response": "モデルが返した原因分析の結果の形式が無効です。",
+          "judge_unavailable": "原因分析用のモデルを利用できません。",
+          "budget_exhausted": "今回の試行でモデルへのリクエスト数が上限に達しました。"
+        },
+        "advanced": "詳細設定",
+        "attribution": "原因分析を有効化",
+        "attributionHelp": "不合格の指標がある場合のみ原因を分析します。トレース構造から変数を挿入できます。",
+        "attributionSystem": "原因分析のシステムプロンプト",
+        "attributionTitle": "原因分析",
+        "attributionUser": "原因分析のユーザープロンプト",
+        "logprobs": "判定確率",
+        "modelDefault": "モデルの既定値",
+        "off": "オフ",
+        "on": "オン",
+        "system": "システムプロンプト",
+        "temperature": "温度",
+        "thinking": "思考モード",
+        "unknown": "不明",
+        "user": "ユーザープロンプト"
+      },
       "form": {
         "editTitle": "診断器を編集",
         "ruleUnavailable": "ルール診断器の新規作成にはまだ対応していません",
@@ -979,9 +1003,10 @@
         "add": "指標を追加",
         "description": "指標の説明",
         "descriptionPlaceholder": "この指標が何を評価するかを記述",
-        "llmHelp": "新規 LLM 診断器は既定の quality（品質）指標を使用します。このフォームでは指標の追加・削除・変更はできません。",
+        "llmHelp": "各指標には一意の名前を指定します。モデルはすべての指標に対して判定を返します。",
         "llmEditHelp": "既存の指標は読み取り専用です。他の設定を編集しても、すべての指標定義は保持されます。",
         "name": "指標名",
+        "tooLong": "{{limit}} 文字以内で入力してください。",
         "nameDuplicate": "指標名は重複できません",
         "namePlaceholder": "例：quality",
         "nameRequired": "指標名を入力してください",
@@ -1064,7 +1089,9 @@
           "defaultLatency": "上限が未設定の場合は、実測した実行時間のみを記録します。",
           "toolSuccessHelp": "結果が判明している呼び出しから成功率を計算し、下限を下回ると異常と判定します。結果が不明な呼び出しは計算から除外し、確認できた失敗の証拠はすべて保持します。",
           "latencyHelp": "実測した実行時間が上限を超えると異常と判定します。"
-        }
+        },
+        "modelSummary": "温度 {{temperature}} · 思考 {{thinking}} · 判定確率 {{probability}}",
+        "noPrompt": "プロンプトは未設定です"
       },
       "builtinDetails": {
         "rewrite_overlap": {
@@ -4579,6 +4606,7 @@
     "matchAll": "すべての一致（{{count}} 件）",
     "first": "最初",
     "last": "最後",
+    "insert": "変数を挿入",
     "tryValue": "値を取得",
     "valuePreview": "値のプレビュー",
     "noMatch": "一致するデータがありません。パスや条件を確認してください。",
