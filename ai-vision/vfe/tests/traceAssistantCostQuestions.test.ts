@@ -252,6 +252,51 @@ test("English token units in Chinese balance questions remain measurements", () 
   }
 })
 
+test("combined token counts with or without 和 stay distinct from payments", () => {
+  for (const unit of ["输入输出 Token", "输入和输出 Token"]) {
+    const debit = "这次调用花了几个小时？账户余额扣了多少" + unit + "？"
+    assert.equal(asksCost(debit), false, debit)
+    assert.equal(asksCost(debit + "实际付款是 20 元吗？"), true, unit)
+    assert.equal(asksCost("这次调用花费了多少" + unit + "？"), false, unit)
+    assert.equal(asksCost("这次调用花费了多少个" + unit + "？"), false, unit)
+  }
+})
+
+test("balance deductions distinguish token counts from token fees", () => {
+  for (const unit of [
+    "输入输出 Token",
+    "输入和输出 Token",
+    "（输入输出 Token）",
+  ]) {
+    const count = "账户余额扣了多少" + unit
+    assert.equal(asksCost(count + "？"), false, count)
+    assert.equal(asksCost(count + " 请给出明细"), false, count)
+    for (const fee of [
+      "费",
+      "费用",
+      "的服务费",
+      "的调用费",
+      "使用费",
+      "的钱",
+      "的金额",
+      "费 请给出明细",
+    ]) {
+      const question = count + " " + fee + "？"
+      assert.equal(asksCost(question), true, question)
+    }
+  }
+})
+
+test("time spent and free quota after a token count are not charges", () => {
+  for (const question of [
+    "这次调用花了多少 Token 费了多久？",
+    "这次调用花了多少输入输出 Token 费时这么久？",
+    "账户余额扣了多少输入输出 Token 免费额度？",
+  ]) {
+    assert.equal(asksCost(question), false, question)
+  }
+})
+
 test("parentheses around a currency keep amounts and billing questions local", () => {
   const duration = "这次调用花了几个小时？"
   for (const unit of ["元", "（元）"]) {
