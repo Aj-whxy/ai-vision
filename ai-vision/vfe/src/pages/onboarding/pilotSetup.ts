@@ -209,34 +209,6 @@ export function pilotConfiguration(options: PilotConfigurationOptions) {
   )
 }
 
-export function pilotConfigurationMergeSnippet(
-  options: PilotConfigurationOptions
-) {
-  const parts = pilotConfigurationParts(options)
-  if (!parts) return null
-  const {
-    agentId: appId,
-    captureMessageContent = false,
-    supplementalHttp = false,
-  } = options
-  const { origin, headers } = parts
-  const snippet: Record<string, unknown> = {
-    agents: pilotAgentPolicies(appId, captureMessageContent),
-  }
-  if (supplementalHttp) {
-    snippet.http = {
-      enabled: true,
-      url: `${origin}/api/public/pilot/v1/events`,
-      headers,
-    }
-  }
-  snippet.otlpTrace = {
-    ...(captureMessageContent ? { captureMessageContent: true } : {}),
-    headers,
-  }
-  return JSON.stringify(snippet, null, 2)
-}
-
 export const pilotInstallCommands: Record<CodexPilotPlatform, string> = {
   unix: `curl -fsSL ${latestPilotRelease}/installer.sh -o /tmp/loongsuite-pilot-installer.sh && bash /tmp/loongsuite-pilot-installer.sh install --package-url ${latestPilotRelease}/loongsuite-pilot.tar.gz`,
   windows: [

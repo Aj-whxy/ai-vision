@@ -6,9 +6,13 @@ import {
   detectCodexPilotPlatform,
   pilotConfigOrigin,
   pilotConfiguration,
-  pilotConfigurationMergeSnippet,
   pilotInstallCommands,
 } from "../src/pages/onboarding/pilotSetup.ts"
+import {
+  mergePilotConfig,
+  pilotSummary,
+  pilotSwitches,
+} from "../src/pages/onboarding/pilotMerge.ts"
 
 const project = {
   agentId: "claude-code",
@@ -147,7 +151,7 @@ test("Pilot only generates configuration for valid Agent IDs and safe origins", 
   )
 })
 
-test("Pilot merge snippets keep shared configuration for other applications intact", () => {
+test("Pilot local merge keeps shared configuration for other applications intact", () => {
   const deploymentUrl = "https://aivision.example"
   const opencodeUuid = "22222222-2222-4222-8222-222222222222"
   const existing = {
@@ -172,179 +176,328 @@ test("Pilot merge snippets keep shared configuration for other applications inta
       captureMessageContent: false,
     },
   }
-  const codexSnippet = JSON.parse(
-    pilotConfigurationMergeSnippet({
-      ...project,
-      agentId: "codex",
-      deploymentUrl,
-    })!
+  const config = pilotConfiguration({
+    ...project,
+    agentId: "codex",
+    deploymentUrl,
+  })!
+  const { output: merged, kept } = mergePilotConfig(
+    JSON.stringify(existing),
+    config
   )
-  assert.deepEqual(codexSnippet, {
-    agents: {
-      codex: { enabled: true, captureMessageContent: false },
-    },
-    otlpTrace: {
-      headers: {
-        "X-AIVision-Pilot-codex": `Basic ${Buffer.from(`${project.projectUuid}:${project.projectKey}`).toString("base64")}`,
-      },
-    },
+  assert.deepEqual(kept, ["opencode"])
+  const output = JSON.parse(merged)
+  assert.deepEqual(output.agents.opencode, existing.agents.opencode)
+  assert.equal(output.agents.codex.enabled, true)
+  assert.deepEqual(output.http.headers, {
+    ...existing.http.headers,
+    ...JSON.parse(config).otlpTrace.headers,
   })
-  assert.deepEqual(
-    {
-      ...existing,
-      agents: { ...existing.agents, ...codexSnippet.agents },
-      otlpTrace: {
-        ...existing.otlpTrace,
-        ...codexSnippet.otlpTrace,
-        headers: {
-          ...existing.otlpTrace.headers,
-          ...codexSnippet.otlpTrace.headers,
-        },
-      },
-    },
-    {
-      ...existing,
-      agents: {
-        ...existing.agents,
-        codex: { enabled: true, captureMessageContent: false },
-      },
-      otlpTrace: {
-        ...existing.otlpTrace,
-        headers: {
-          ...existing.otlpTrace.headers,
-          "X-AIVision-Pilot-codex": `Basic ${Buffer.from(`${project.projectUuid}:${project.projectKey}`).toString("base64")}`,
-        },
-      },
-    }
+  assert.deepEqual(output.otlpTrace.headers, output.http.headers)
+  const compact = JSON.stringify(output)
+  const repeated = mergePilotConfig(compact, config)
+  assert.equal(repeated.changed, false)
+  assert.equal(repeated.output, compact)
+  const disabled = {
+    ...existing,
+    http: { enabled: false },
+    custom: { keep: 42 },
+  }
+  const unchanged = JSON.parse(
+    mergePilotConfig(JSON.stringify(disabled), config).output
   )
-  const optedInSnippet = JSON.parse(
-    pilotConfigurationMergeSnippet({
-      ...project,
-      agentId: "codex",
-      deploymentUrl,
-      captureMessageContent: true,
+  assert.equal(unchanged.http.enabled, false)
+  assert.deepEqual(unchanged.custom, disabled.custom)
+  const optedIn = pilotConfiguration({
+    ...project,
+    agentId: "codex",
+    deploymentUrl,
+    supplementalHttp: true,
+  })!
+  const enabled = JSON.parse(
+    mergePilotConfig(JSON.stringify(disabled), optedIn, false, true).output
+  )
+  assert.deepEqual(enabled.http.headers, output.http.headers)
+  assert.throws(
+    () =>
+      mergePilotConfig(
+        merged,
+        pilotConfiguration({
+          ...project,
+          agentId: "codex",
+          projectUuid: opencodeUuid,
+          deploymentUrl,
+        })!
+      ),
+    /project/
+  )
+  assert.throws(
+    () =>
+      mergePilotConfig(
+        merged,
+        pilotConfiguration({
+          ...project,
+          deploymentUrl: "https://other.example",
+        })!
+      ),
+    /destination/
+  )
+  assert.throws(
+    () => mergePilotConfig(' {"agents":{"other":{"enabled":true}}}', optedIn),
+    /binding/
+  )
+  for (const invalid of [
+    "{",
+    "[]",
+    "null",
+    '{"agents":{},"http":false}',
+    '{"unrelated":true}',
+    '{"agents":{},"id":9007199254740993}',
+    '{"agents":{},"agents":{}}',
+  ])
+    assert.throws(() => mergePilotConfig(invalid, config), /invalid/)
+})
+
+const codex = {
+  ...project,
+  agentId: "codex",
+  deploymentUrl: "https://aivision.example",
+}
+const codexConfig = pilotConfiguration(codex)!
+
+function openCodeConfig() {
+  return JSON.parse(
+    pilotConfiguration({
+      ...codex,
+      agentId: "opencode",
+      projectUuid: "22222222-2222-4222-8222-222222222222",
       supplementalHttp: true,
     })!
   )
-  assert.deepEqual(optedInSnippet, {
-    agents: {
-      codex: { enabled: true, captureMessageContent: true },
-    },
-    http: {
-      enabled: true,
-      url: `${deploymentUrl}/api/public/pilot/v1/events`,
-      headers: {
-        "X-AIVision-Pilot-codex": `Basic ${Buffer.from(`${project.projectUuid}:${project.projectKey}`).toString("base64")}`,
-      },
-    },
-    otlpTrace: {
-      captureMessageContent: true,
-      headers: {
-        "X-AIVision-Pilot-codex": `Basic ${Buffer.from(`${project.projectUuid}:${project.projectKey}`).toString("base64")}`,
-      },
-    },
+}
+
+test("enabling Codex capture preserves OpenCode's effective opt-out", () => {
+  const config = pilotConfiguration({ ...codex, captureMessageContent: true })!
+  for (const captureMessageContent of [undefined, false, true]) {
+    const source = openCodeConfig()
+    source.agents.opencode.captureMessageContent = captureMessageContent
+    const saved = mergePilotConfig(JSON.stringify(source), config).output
+    const { agents, otlpTrace } = JSON.parse(saved)
+    assert.equal(otlpTrace.captureMessageContent, true)
+    assert.equal(agents.codex.captureMessageContent, true)
+    assert.equal(agents.opencode.captureMessageContent, false)
+  }
+})
+
+test("Pilot import and merge use the HTTP URL only when enabled is omitted", () => {
+  for (const enabled of [undefined, true, false]) {
+    const source = openCodeConfig()
+    source.http.enabled = enabled
+    const text = JSON.stringify(source)
+    const expected = enabled ?? true
+    assert.equal(pilotSwitches(text, "codex").http, expected)
+    const config = pilotConfiguration({
+      ...codex,
+      supplementalHttp: !expected,
+    })!
+    const { http } = JSON.parse(mergePilotConfig(text, config).output)
+    assert.equal(http.enabled, expected)
+    if (expected)
+      assert.deepEqual(http.headers, {
+        ...source.http.headers,
+        ...JSON.parse(config).otlpTrace.headers,
+      })
+  }
+})
+
+test("Pilot merge preserves implicit and explicit SLS logging decisions", () => {
+  const sls = {
+    enabled: true,
+    project: "example",
+    logstore: "logs",
+    endpoint: "https://sls.example",
+  }
+  for (const collectLog of [undefined, true, false]) {
+    const source = JSON.stringify({ ...openCodeConfig(), sls, collectLog })
+    const saved = JSON.parse(mergePilotConfig(source, codexConfig).output)
+    assert.equal(saved.collectLog, collectLog)
+    assert.deepEqual(saved.sls, sls)
+  }
+})
+
+test("Pilot merge blocks conflicting active CMS but retains inactive CMS", () => {
+  const endpoint = "https://cms.example"
+  const licenseKey = "synthetic"
+  const source = openCodeConfig()
+  delete source.otlpTrace.endpoint
+  for (const enabled of [undefined, false, true]) {
+    source.cms = { enabled, endpoint, licenseKey }
+    assert.throws(
+      () => mergePilotConfig(JSON.stringify(source), codexConfig),
+      /destination/
+    )
+  }
+  for (const cms of [{ endpoint }, { licenseKey }]) {
+    source.cms = cms
+    const saved = mergePilotConfig(JSON.stringify(source), codexConfig).output
+    assert.deepEqual(JSON.parse(saved).cms, cms)
+  }
+})
+
+test("missing OTLP routes require a same-deployment binding even with HTTP off", () => {
+  const key = "X-AIVision-Pilot-opencode"
+  for (const enabled of [true, false]) {
+    const source = openCodeConfig()
+    source.http.enabled = enabled
+    delete source.otlpTrace.headers[key]
+    const saved = mergePilotConfig(JSON.stringify(source), codexConfig).output
+    assert.equal(
+      JSON.parse(saved).otlpTrace.headers[key],
+      source.http.headers[key]
+    )
+    for (const http of [
+      { ...source.http, headers: {} },
+      { ...source.http, url: undefined },
+    ]) {
+      assert.throws(
+        () =>
+          mergePilotConfig(JSON.stringify({ ...source, http }), codexConfig),
+        /binding/
+      )
+    }
+  }
+})
+
+test("Pilot summary compares inherited content and reporting settings", () => {
+  const source = openCodeConfig()
+  delete source.agents
+  delete source.http.enabled
+  const config = pilotConfiguration({
+    ...codex,
+    agentId: "opencode",
+    projectUuid: "22222222-2222-4222-8222-222222222222",
+    captureMessageContent: true,
+  })!
+  const text = JSON.stringify(source)
+  const merged = mergePilotConfig(text, config)
+  const summary = pilotSummary(text, merged.output, "opencode", merged.kept)
+  assert.deepEqual(summary.changes, [
+    { label: "OpenCode", action: "start", moved: false },
+  ])
+  assert.equal(summary.reporting, undefined)
+  const off = mergePilotConfig(
+    merged.output,
+    JSON.stringify(openCodeConfig()),
+    false,
+    false
+  )
+  const changed = pilotSummary(merged.output, off.output, "opencode", off.kept)
+  assert.equal(changed.changes[0].action, "stop")
+  assert.equal(changed.reporting, false)
+})
+
+test("HTTP-only imports recover OTLP only for a matching deployment", () => {
+  const { http } = openCodeConfig()
+  const text = JSON.stringify({ http })
+  assert.equal(pilotSwitches(text, "codex").http, true)
+  const saved = JSON.parse(mergePilotConfig(text, codexConfig).output)
+  assert.deepEqual(saved.otlpTrace.headers, {
+    ...http.headers,
+    ...JSON.parse(codexConfig).otlpTrace.headers,
   })
-  assert.equal(
-    pilotConfigurationMergeSnippet({
-      ...project,
-      deploymentUrl: "http://example.com",
-    }),
-    null
+  assert.deepEqual(saved.http.headers, saved.otlpTrace.headers)
+  delete http.url
+  assert.throws(
+    () => mergePilotConfig(JSON.stringify({ http }), codexConfig),
+    /binding/
   )
 })
 
-test("Qoder policies cover the JetBrains qoder-idea record type without changing other agents", () => {
-  const deploymentUrl = "https://aivision.example"
-  for (const captureMessageContent of [false, true]) {
-    const expectedAgents = {
-      qoder: { enabled: true, captureMessageContent },
-      "qoder-idea": { enabled: true, captureMessageContent },
-    }
-    const fullConfig = JSON.parse(
-      pilotConfiguration({
-        ...project,
-        agentId: "qoder",
-        deploymentUrl,
-        captureMessageContent,
-      })!
-    )
-    assert.deepEqual(fullConfig.agents, expectedAgents)
-    const mergeSnippet = JSON.parse(
-      pilotConfigurationMergeSnippet({
-        ...project,
-        agentId: "qoder",
-        deploymentUrl,
-        captureMessageContent,
-      })!
-    )
-    assert.deepEqual(mergeSnippet.agents, expectedAgents)
-    assert.equal(
-      mergeSnippet.otlpTrace.captureMessageContent,
-      captureMessageContent ? true : undefined
-    )
-  }
-
-  const existing = {
-    agents: {
-      opencode: { enabled: true, captureMessageContent: true },
-      qoder: { enabled: true, captureMessageContent: true },
-    },
-    otlpTrace: {
-      captureMessageContent: true,
-      headers: {
-        "X-AIVision-Pilot-opencode": "existing-opencode-credential",
-      },
-    },
-  }
-  const qoderSnippet = JSON.parse(
-    pilotConfigurationMergeSnippet({
-      ...project,
+test("Qoder reimport preserves mixed policies until capture is edited", () => {
+  for (const captureMessageContent of [true, false]) {
+    const config = pilotConfiguration({
+      ...codex,
       agentId: "qoder",
-      deploymentUrl,
+      captureMessageContent,
     })!
+    const source = JSON.parse(config)
+    source.otlpTrace.captureMessageContent = true
+    source.agents["qoder-idea"].captureMessageContent = !captureMessageContent
+    const text = JSON.stringify(source)
+    const saved = JSON.parse(mergePilotConfig(text, config, false, true).output)
+    assert.deepEqual(saved.agents, source.agents)
+    assert.equal(saved.otlpTrace.captureMessageContent, true)
+    const edited = JSON.parse(
+      mergePilotConfig(text, config, false, true, true).output
+    )
+    assert.deepEqual(edited.agents, JSON.parse(config).agents)
+    assert.equal(edited.otlpTrace.captureMessageContent, captureMessageContent)
+  }
+})
+
+test("route-only apps preserve capture and recover same-deployment bindings", () => {
+  const config = pilotConfiguration({ ...codex, captureMessageContent: true })!
+  for (const missing of ["otlpTrace", "http"]) {
+    const source = openCodeConfig()
+    delete source.agents
+    delete source[missing].headers
+    const merged = mergePilotConfig(JSON.stringify(source), config, false, true)
+    const saved = JSON.parse(merged.output)
+    assert.deepEqual(merged.kept, ["opencode"])
+    assert.equal(saved.agents.opencode.captureMessageContent, false)
+    assert.deepEqual(saved.http.headers, saved.otlpTrace.headers)
+    assert.equal(
+      saved.http.headers["X-AIVision-Pilot-opencode"],
+      openCodeConfig().http.headers["X-AIVision-Pilot-opencode"]
+    )
+  }
+  const source = openCodeConfig()
+  source.agents.opencode = { enabled: false }
+  delete source.http.headers
+  const saved = JSON.parse(
+    mergePilotConfig(JSON.stringify(source), config).output
   )
-  assert.deepEqual(
-    {
-      ...existing,
-      agents: { ...existing.agents, ...qoderSnippet.agents },
-      otlpTrace: {
-        ...existing.otlpTrace,
-        ...qoderSnippet.otlpTrace,
-        headers: {
-          ...existing.otlpTrace.headers,
-          ...qoderSnippet.otlpTrace.headers,
-        },
-      },
-    },
-    {
-      ...existing,
-      agents: {
-        ...existing.agents,
-        qoder: { enabled: true, captureMessageContent: false },
-        "qoder-idea": { enabled: true, captureMessageContent: false },
-      },
-      otlpTrace: {
-        ...existing.otlpTrace,
-        headers: {
-          ...existing.otlpTrace.headers,
-          "X-AIVision-Pilot-qoder": `Basic ${Buffer.from(`${project.projectUuid}:${project.projectKey}`).toString("base64")}`,
-        },
-      },
+  assert.deepEqual(saved.agents.opencode, { enabled: false })
+  assert.equal(saved.http.headers["X-AIVision-Pilot-opencode"], undefined)
+})
+
+test("Qoder merges two policies on one route in either direction", () => {
+  for (const supplementalHttp of [false, true]) {
+    for (const captureMessageContent of [false, true]) {
+      const qoder = pilotConfiguration({
+        ...codex,
+        agentId: "qoder",
+        supplementalHttp,
+        captureMessageContent,
+      })!
+      const other = pilotConfiguration({
+        ...codex,
+        supplementalHttp,
+        captureMessageContent: !captureMessageContent,
+      })!
+      for (const [source, target] of [
+        [qoder, other],
+        [other, qoder],
+      ]) {
+        const saved = JSON.parse(mergePilotConfig(source, target).output)
+        assert.deepEqual(saved.agents, {
+          ...JSON.parse(other).agents,
+          qoder: { enabled: true, captureMessageContent },
+          "qoder-idea": { enabled: true, captureMessageContent },
+        })
+        assert.equal(saved.otlpTrace.captureMessageContent, true)
+        assert.equal(saved.http.enabled, supplementalHttp)
+        assert.deepEqual(saved.otlpTrace.headers, {
+          ...JSON.parse(other).otlpTrace.headers,
+          ...JSON.parse(qoder).otlpTrace.headers,
+        })
+        if (supplementalHttp)
+          assert.deepEqual(saved.http.headers, saved.otlpTrace.headers)
+      }
     }
-  )
-  assert.equal(
-    Object.hasOwn(
-      JSON.parse(
-        pilotConfigurationMergeSnippet({
-          ...project,
-          agentId: "qoder-cn",
-          deploymentUrl,
-        })!
-      ).agents,
-      "qoder-idea"
-    ),
-    false
-  )
+  }
+  const cn = pilotConfiguration({ ...codex, agentId: "qoder-cn" })!
+  assert.equal(JSON.parse(cn).agents["qoder-idea"], undefined)
 })
 
 type PilotAgentPolicy = {
@@ -456,35 +609,6 @@ function applyPilotV1240ContentPolicy(
   return next
 }
 
-function mergePilotConfiguration(
-  existing: {
-    agents: Record<string, PilotAgentPolicy>
-    otlpTrace: {
-      captureMessageContent?: boolean
-      headers: Record<string, string>
-    }
-  },
-  snippet: {
-    agents: Record<string, PilotAgentPolicy>
-    otlpTrace: {
-      captureMessageContent?: boolean
-      headers: Record<string, string>
-    }
-  }
-) {
-  return {
-    agents: { ...existing.agents, ...snippet.agents },
-    otlpTrace: {
-      ...existing.otlpTrace,
-      ...snippet.otlpTrace,
-      headers: {
-        ...existing.otlpTrace.headers,
-        ...snippet.otlpTrace.headers,
-      },
-    },
-  }
-}
-
 function qoderIdeaRecord(): PilotRecord {
   return {
     "gen_ai.agent.type": "qoder-idea",
@@ -574,28 +698,15 @@ test("Pilot v1.24.0 content policy suppresses qoder-idea prompts, replies, and t
     applyPilotV1240ContentPolicy(record, captureFullConfig.agents)
   )
 
-  const mergeSnippet = JSON.parse(
-    pilotConfigurationMergeSnippet({
-      ...project,
-      agentId: "qoder",
-      deploymentUrl,
-    })!
-  )
-  assert.equal(mergeSnippet.otlpTrace.captureMessageContent, undefined)
-
-  const mergedWithoutGlobalCapture = mergePilotConfiguration(
-    {
-      agents: {
-        opencode: { enabled: true, captureMessageContent: true },
-      },
-      otlpTrace: {
-        headers: {
-          "X-AIVision-Pilot-opencode": "existing-opencode-credential",
-        },
-      },
-    },
-    mergeSnippet
-  )
+  const existing = openCodeConfig()
+  existing.agents.opencode.captureMessageContent = true
+  delete existing.otlpTrace.captureMessageContent
+  const merge = () =>
+    JSON.parse(
+      mergePilotConfig(JSON.stringify(existing), JSON.stringify(fullConfig))
+        .output
+    )
+  const mergedWithoutGlobalCapture = merge()
   assert.equal(
     mergedWithoutGlobalCapture.otlpTrace.captureMessageContent,
     undefined
@@ -603,23 +714,9 @@ test("Pilot v1.24.0 content policy suppresses qoder-idea prompts, replies, and t
   assertQoderIdeaContentSuppressed(
     applyPilotV1240ContentPolicy(record, mergedWithoutGlobalCapture.agents)
   )
-
-  const mergedWithGlobalCapture = mergePilotConfiguration(
-    {
-      agents: {
-        opencode: { enabled: true, captureMessageContent: true },
-        qoder: { enabled: true, captureMessageContent: true },
-        "qoder-idea": { enabled: true, captureMessageContent: true },
-      },
-      otlpTrace: {
-        captureMessageContent: true,
-        headers: {
-          "X-AIVision-Pilot-opencode": "existing-opencode-credential",
-        },
-      },
-    },
-    mergeSnippet
-  )
+  existing.otlpTrace.captureMessageContent = true
+  Object.assign(existing.agents, captureFullConfig.agents)
+  const mergedWithGlobalCapture = merge()
   assert.equal(mergedWithGlobalCapture.otlpTrace.captureMessageContent, true)
   assert.deepEqual(mergedWithGlobalCapture.agents, {
     opencode: { enabled: true, captureMessageContent: true },
