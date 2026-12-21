@@ -2,6 +2,7 @@ import {
   lazy,
   Suspense,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -71,6 +72,7 @@ import { askModel, type Answer, type Excerpts } from "./answers"
 import { nativeSpans, langfuseSpans } from "./signals"
 import { topics, answerLocally, filteredAnswer } from "./local"
 import { recordQuestion, useQuestionRuns } from "./runs"
+import { JumpToBottom } from "./JumpToBottom"
 import { PeriodComparison, type PeriodRequest } from "./PeriodComparison"
 import { QuestionHistory } from "./QuestionHistory"
 import { LocalSuggestions } from "./LocalSuggestions"
@@ -516,16 +518,12 @@ function Conversation({
     ? available.find((m) => m.uuid === selected)
     : undefined
   useEffect(() => () => request.current?.abort(), [hidden])
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scroll.current
     if (!el) return
-    const latest = answers.at(-1)
-    if (
-      !pending &&
-      !problem &&
-      (latest?.breakdown || latest?.coverage || latest?.selection)
-    ) {
-      // Long result sets should start at the question, even on a short drawer.
+    if (!pending && !problem && answers.length) {
+      // Start each answer at its question, even when a chart or a long list
+      // of citations extends below the visible area.
       const turn = el.querySelector('[role="log"]')?.lastElementChild
       if (turn) {
         el.scrollTop +=
@@ -925,11 +923,23 @@ function Conversation({
         hidden && "hidden"
       )}
     >
-      <header className="flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-3">
+      <header className="@container/header flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-3">
         <MessagesSquare aria-hidden="true" className="size-4 text-chart-1" />
         <h2 className="text-sm font-semibold">{t("traceAssistant.title")}</h2>
         <span className="text-xs text-muted-foreground">AVA</span>
         <div className="ml-auto flex items-center">
+          {!analyzing &&
+            !browsing &&
+            !inspecting &&
+            !!answers.length &&
+            !pending &&
+            !problem && (
+              <JumpToBottom
+                key={answers.length}
+                viewport={scroll}
+                input={input}
+              />
+            )}
           <Button
             type="button"
             variant="ghost"
