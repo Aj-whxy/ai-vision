@@ -1,5 +1,33 @@
 import type { ChartKind, Datum } from "./plot.ts"
 
+export type CostRankMode =
+  | "current"
+  | "increase"
+  | "decrease"
+  | "movement"
+  | "growth"
+
+export type CostComparisonRow = {
+  label: string
+  baselineValue: number
+  currentValue: number
+  baselineDisplay: string
+  currentDisplay: string
+  deltaSign: "" | "+" | "−"
+  deltaDisplay: string
+  growthDisplay: string | null
+  zeroBaseline?: boolean
+}
+
+export type CostComparisonChartSpec = {
+  title: string
+  baselineLabel: string
+  currentLabel: string
+  unit: string
+  rows: CostComparisonRow[]
+  note?: string
+}
+
 export type Translate = (
   key: string,
   options?: Record<string, unknown>
@@ -10,7 +38,9 @@ export type AggregateReply = {
   supported: boolean
   model?: string
   period?: "current" | "previous"
+  rankMode?: CostRankMode
   chart?: { title: string; kind: ChartKind; rows: Datum[]; initial?: number }
+  comparison?: CostComparisonChartSpec
   followUps?: string[]
   choices?: { label: string; question: string; reset?: boolean }[]
 }
@@ -114,7 +144,7 @@ export function byModel(q: string) {
 // Ranking relative growth requires a baseline for each model. A ranking
 // by the absolute change in calls or spend cannot answer that question.
 export const relativeRank =
-  /百分比|百分之|增长率|变化率|变动率|增幅|降幅|增速|涨幅|増加率|変化率|増減率|伸び率|割合|[%％]|\b(?:percent(?:age)?|relative|growth rate|rate of (?:growth|change|increase|decrease))\b/i
+  /百分比|百分之|增长率|减少率|下降率|变化率|变动率|增幅|降幅|增速|涨幅|増加率|減少率|変化率|増減率|伸び率|割合|[%％]|\b(?:percent(?:age)?|relative|growth rate|rate of (?:growth|change|increase|decrease))\b/i
 
 // Match IDs literally (never as user-supplied regular expressions). Prefer
 // the longest overlapping ID. Null means a target was ambiguous or absent

@@ -574,9 +574,14 @@ test("changes compare full totals and a follow-up can address a growth driver ou
   assert.match(delta.text, /\+USD 1\.44/)
   const driver = ask("哪个模型贡献了最多增量？", delta)
   assert.equal(driver.model, "review-pro")
+  assert.equal(driver.rankMode, "increase")
   assert.deepEqual(
-    driver.chart?.rows.map((r) => r.value),
-    [1.44, 2.88]
+    driver.comparison?.rows.map((r) => [
+      r.label,
+      r.baselineValue,
+      r.currentValue,
+    ]),
+    [["review-pro", 1.44, 2.88]]
   )
   const prior = ask("它上个时段花了多少？", driver)
   assert.equal(prior.period, "previous")
@@ -599,7 +604,7 @@ test("suggestions resolve in all three languages and the model context survives 
       const reply = ask(q)
       assert.equal(reply.topic, topic, q)
       assert.ok(reply.supported, q)
-      assert.ok(reply.chart, q)
+      assert.ok(reply.chart || reply.comparison, q)
     }
     const driver = ask(prompt.askDrivers)
     const prior = ask(prompt.askPrevious, driver)
@@ -645,11 +650,12 @@ test("ambiguous inputs, dates outside the queried windows and invalid scenarios 
     "review-pro-plus 总费用？",
     "昨天费用是多少？",
     "当前页费用是多少？",
-    "如果用量减少到 10% 能省多少？",
     "按小时看费用趋势",
     "用量减少 110% 能省多少？",
     "如果减少 10% 或 30% 能省多少？",
     "如果减少 -20% 呢？",
+    "如果用量减少到 120% 能省多少？",
+    "如果用量增加 1500% 呢？",
   ]) {
     const reply = ask(q)
     assert.equal(reply.supported, false, q)
@@ -855,15 +861,12 @@ test("explicit months, unrecognized model IDs and unsupported rankings cannot in
     "What did o3 cost?",
     "o3 上个时段花了多少钱？",
     "How did costs for review-pro and o3 change?",
-    "Which model had the largest cost change?",
-    "哪个模型费用变动最大？",
-    "Which model had the highest percentage increase in cost?",
-    "哪个模型的费用增长率最高？",
   ]) {
     for (const context of [undefined, prior]) {
       const reply = ask(q, context)
       assert.equal(reply.supported, false, q)
       assert.equal(reply.chart, undefined, q)
+      assert.equal(reply.comparison, undefined, q)
     }
   }
   assert.match(
@@ -878,24 +881,20 @@ test("explicit months, unrecognized model IDs and unsupported rankings cannot in
   assert.match(known.ask("What did o3 cost?", prior).text, /o3.*2\.88/)
 })
 
-test("only an explicit relative usage reduction can produce a savings chart", async () => {
+test("only explicit usage scenarios produce estimates while ambiguous or contradictory prompts fail closed", async () => {
   const { ask } = await conversation(await windowCosts(), "en-US")
   for (const q of [
-    "如果用量上涨20%，费用是多少？",
     "降到20%呢？",
-    "如果用量降到20%，能省多少？",
     "如果用量为20%，费用是多少？",
     "用量减少 20 到 30% 能省多少？",
-    "What if usage rises by 20%?",
-    "What if we cut usage to 20%?",
     "What if we don't reduce usage by 20%?",
     "What if prices drop by 20%?",
     "If we cut usage by 20% and double prices?",
     "How much could we save with 20% more usage?",
     "How much could we save without 20% less usage?",
     "How much could we save with 20% less usage fees?",
-    "利用量が20％増加したら？",
-    "利用量を20％に削減したら？",
+    "What if we reduce usage to 120%?",
+    "What if we increase usage by 1500%?",
   ]) {
     const reply = ask(q)
     assert.equal(reply.supported, false, q)
@@ -912,6 +911,45 @@ test("only an explicit relative usage reduction can produce a savings chart", as
     assert.deepEqual(
       reply.chart?.rows.map((row) => row.value),
       [52.88, 42.304],
+      q
+    )
+  }
+  for (const q of [
+    "如果用量减少到 10% 能省多少？",
+    "What if we reduce usage to 10%?",
+    "利用量を10％に削減したら？",
+  ]) {
+    const reply = ask(q)
+    assert.equal(reply.supported, true, q)
+    assert.deepEqual(
+      reply.chart?.rows.map((row) => row.value),
+      [52.88, 5.288],
+      q
+    )
+  }
+  for (const q of [
+    "如果用量降到20%，能省多少？",
+    "What if we cut usage to 20%?",
+    "利用量を20％に削減したら？",
+  ]) {
+    const reply = ask(q)
+    assert.equal(reply.supported, true, q)
+    assert.deepEqual(
+      reply.chart?.rows.map((row) => row.value),
+      [52.88, 10.576],
+      q
+    )
+  }
+  for (const q of [
+    "如果用量上涨20%，费用是多少？",
+    "What if usage rises by 20%?",
+    "利用量が20％増加したら？",
+  ]) {
+    const reply = ask(q)
+    assert.equal(reply.supported, true, q)
+    assert.deepEqual(
+      reply.chart?.rows.map((row) => row.value),
+      [52.88, 63.456],
       q
     )
   }
@@ -951,4 +989,320 @@ test("short names do not select prefixes and explicit targets override earlier t
   for (const q of ["o3 花了多少钱？", "What did o3 cost?", "o3 の費用は？"]) {
     assert.equal(ask(q, prior).model, "o3")
   }
+})
+
+async function multiModelWindow(options?: {
+  currency?: string
+  previousCurrency?: string
+  previousAdditive?: boolean
+}) {
+  const cur = options?.currency ?? "USD"
+  const prevCur = options?.previousCurrency ?? cur
+  const prevAdditive = options?.previousAdditive ?? true
+  const mkUsage = (
+    amount: string,
+    calls: number,
+    currency: string,
+    additive = true
+  ) => {
+    const u = usage(amount, calls)
+    u.costCoverage.currency = currency
+    u.costCoverage.additive = additive
+    if (!additive) {
+      u.costCoverage.knownSubtotal = null
+      u.cost.total = null
+    }
+    return u
+  }
+  return analyzeCosts(
+    {
+      kind: "window",
+      range,
+      metrics: {
+        agent_product: "Codex",
+        async load(params) {
+          const isCurrent = params.from === Number(range.from)
+          const currency = isCurrent ? cur : prevCur
+          const additive = isCurrent ? true : prevAdditive
+          const rows = isCurrent
+            ? [
+                { value: "model-a", amount: "6", calls: 6 },
+                { value: "model-b", amount: "100", calls: 10 },
+                { value: "model-c", amount: "40", calls: 4 },
+                { value: "model-d", amount: "50", calls: 5 }, // zero baseline
+                { value: "model-s", amount: "60", calls: 6 },
+              ]
+            : [
+                { value: "model-a", amount: "2", calls: 2 },
+                { value: "model-b", amount: "80", calls: 8 },
+                { value: "model-c", amount: "100", calls: 10 },
+                { value: "model-s", amount: "60", calls: 6 },
+              ]
+          const totalCalls = rows.reduce((s, r) => s + r.calls, 0)
+          const totalAmount = isCurrent ? "256" : "242"
+          return {
+            data: {
+              traceCount: rows.length,
+              errorCount: 0,
+              latencyMs: { count: 0, p95: null },
+              meta: {
+                ...params,
+                filters: [],
+                complete: true,
+                timeBoundary: "fromInclusiveToExclusive",
+              },
+              coverage: {
+                billableCalls: totalCalls,
+                knownUsageCalls: totalCalls,
+                knownTokens: 100,
+              },
+              usage: mkUsage(totalAmount, totalCalls, currency, additive),
+              groups: rows.map((row) => ({
+                dimension: "model",
+                value: row.value,
+                callCount: row.calls,
+                usage: mkUsage(row.amount, row.calls, currency, additive),
+              })),
+            } as NativeTraceMetricsResponse,
+          }
+        },
+      },
+    },
+    new AbortController().signal,
+    () => {}
+  )
+}
+
+test("chat rankings compare increase, decrease, absolute movement, and growth rate with follow-up mode switching in all 3 locales", async () => {
+  const result = await multiModelWindow()
+  for (const [locale, queries] of [
+    [
+      "en-US",
+      {
+        movement: "Which model had the largest cost change?",
+        growth: "Which model had the highest percentage increase in cost?",
+        growthFollowUp: "What about by growth rate?",
+        movementFollowUp: "What about by absolute movement?",
+        decrease: "Which model had the largest cost decrease?",
+        pctDecrease: "Which model had the largest percentage decrease in cost?",
+      },
+    ],
+    [
+      "zh-CN",
+      {
+        movement: "哪个模型费用变动最大？",
+        growth: "哪个模型的费用增长率最高？",
+        growthFollowUp: "按增长率呢？",
+        movementFollowUp: "按绝对变动呢？",
+        decrease: "哪个模型费用减少最多？",
+        pctDecrease: "哪个模型费用降幅最大？",
+      },
+    ],
+    [
+      "ja-JP",
+      {
+        movement: "費用の絶対変動が最大のモデルは？",
+        growth: "費用の増加率が最も高いモデルは？",
+        growthFollowUp: "増加率では？",
+        movementFollowUp: "絶対変動では？",
+        decrease: "費用の減少額が最大のモデルは？",
+        pctDecrease: "費用の減少率が最も大きいモデルは？",
+      },
+    ],
+  ] as const) {
+    const { ask } = await conversation(result, locale)
+
+    // Absolute movement: model-c (−60) ranks above model-d (+50) and model-b (+20)
+    const mov = ask(queries.movement)
+    assert.equal(mov.supported, true, queries.movement)
+    assert.equal(mov.rankMode, "movement", queries.movement)
+    assert.equal(mov.model, "model-c", queries.movement)
+    assert.match(mov.text, /−USD 60\.00/, queries.movement)
+    assert.deepEqual(
+      mov.comparison?.rows.map((r) => [r.label, r.deltaSign, r.growthDisplay]),
+      [
+        ["model-c", "−", "−60.00%"],
+        ["model-d", "+", null],
+        ["model-b", "+", "+25.00%"],
+        ["model-a", "+", "+200.00%"],
+      ],
+      queries.movement
+    )
+
+    // Growth rate: model-a ($2 -> $6, +200%) beats model-b ($80 -> $100, +25%),
+    // and zero-baseline model-d is excluded with an explicit note.
+    const gr = ask(queries.growth)
+    assert.equal(gr.supported, true, queries.growth)
+    assert.equal(gr.rankMode, "growth", queries.growth)
+    assert.equal(gr.model, "model-a", queries.growth)
+    assert.match(gr.text, /\+200\.00%/, queries.growth)
+    assert.match(gr.text, /model-d/, queries.growth)
+    assert.ok(gr.comparison?.note?.includes("model-d"), queries.growth)
+    assert.ok(
+      !gr.comparison?.rows.some((r) => r.label === "model-d"),
+      queries.growth
+    )
+
+    // Follow-up mode switch from movement -> growth -> movement
+    const switchedGrowth = ask(queries.growthFollowUp, mov)
+    assert.equal(switchedGrowth.supported, true, queries.growthFollowUp)
+    assert.equal(switchedGrowth.rankMode, "growth", queries.growthFollowUp)
+    assert.equal(switchedGrowth.model, "model-a", queries.growthFollowUp)
+
+    const switchedMov = ask(queries.movementFollowUp, switchedGrowth)
+    assert.equal(switchedMov.supported, true, queries.movementFollowUp)
+    assert.equal(switchedMov.rankMode, "movement", queries.movementFollowUp)
+    assert.equal(switchedMov.model, "model-c", queries.movementFollowUp)
+
+    // Decrease (monetary) and percentage decrease
+    const dec = ask(queries.decrease)
+    assert.equal(dec.supported, true, queries.decrease)
+    assert.equal(dec.rankMode, "decrease", queries.decrease)
+    assert.equal(dec.model, "model-c", queries.decrease)
+
+    const pctDec = ask(queries.pctDecrease)
+    assert.equal(pctDec.supported, true, queries.pctDecrease)
+    assert.equal(pctDec.rankMode, "growth", queries.pctDecrease)
+    assert.equal(pctDec.model, "model-c", queries.pctDecrease)
+    assert.match(pctDec.text, /−60\.00%/, queries.pctDecrease)
+  }
+})
+
+test("usage scenarios distinguish reduce by, reduce to, increase by (>100%), 0%/100% bounds, and zero baselines", async () => {
+  const result = await multiModelWindow()
+  const { ask } = await conversation(result, "en-US")
+  const base = ask("How much did model-s cost?")
+  assert.equal(base.model, "model-s")
+  assert.match(base.text, /USD 60\.00/)
+
+  const by20 = ask("What if we reduce its usage by 20%?", base)
+  assert.equal(by20.supported, true)
+  assert.match(by20.text, /USD 60\.00.*USD 12\.00.*USD 48\.00/)
+  assert.deepEqual(
+    by20.chart?.rows.map((r) => r.value),
+    [60, 48]
+  )
+
+  const to20 = ask("What if we reduce its usage to 20%?", base)
+  assert.equal(to20.supported, true)
+  assert.match(to20.text, /USD 60\.00.*USD 12\.00.*USD 48\.00/)
+  assert.deepEqual(
+    to20.chart?.rows.map((r) => r.value),
+    [60, 12]
+  )
+
+  const up20 = ask("What if we increase its usage by 20%?", base)
+  assert.equal(up20.supported, true)
+  assert.match(up20.text, /USD 60\.00.*USD 72\.00.*USD 12\.00/)
+  assert.deepEqual(
+    up20.chart?.rows.map((r) => r.value),
+    [60, 72]
+  )
+
+  const up150 = ask("What if we increase its usage by 150%?", base)
+  assert.equal(up150.supported, true)
+  assert.match(up150.text, /USD 60\.00.*USD 150\.00.*USD 90\.00/)
+  assert.deepEqual(
+    up150.chart?.rows.map((r) => r.value),
+    [60, 150]
+  )
+
+  const to0 = ask("What if we reduce its usage to 0%?", base)
+  assert.equal(to0.supported, true)
+  assert.match(to0.text, /zero usage.*USD 0\.00/i)
+  assert.deepEqual(
+    to0.chart?.rows.map((r) => r.value),
+    [60, 0]
+  )
+
+  const to100 = ask("What if we reduce its usage to 100%?", base)
+  assert.equal(to100.supported, true)
+  assert.match(to100.text, /unchanged.*USD 60\.00/i)
+  assert.deepEqual(
+    to100.chart?.rows.map((r) => r.value),
+    [60, 60]
+  )
+
+  // Follow-up scenario switch keeps the model target
+  const followTo = ask("What about reducing to 50%?", by20)
+  assert.equal(followTo.supported, true)
+  assert.equal(followTo.model, "model-s")
+  assert.deepEqual(
+    followTo.chart?.rows.map((r) => r.value),
+    [60, 30]
+  )
+
+  // Zero observed baseline explains zero explicitly (distinct from missing pricing)
+  const { costCoverage } = usage("0", 2)
+  const zeroTrace = await analyzeCosts(
+    { kind: "trace", evidence: { coverage: costCoverage, total: "0" } },
+    new AbortController().signal,
+    () => assert.fail()
+  )
+  const zeroAsk = (await conversation(zeroTrace, "en-US")).ask
+  const zeroScenario = zeroAsk("What if we increase usage by 150%?")
+  assert.equal(zeroScenario.supported, true)
+  assert.equal(zeroScenario.chart, undefined)
+  assert.match(zeroScenario.text, /USD 0\.00.*not missing pricing/i)
+
+  // Routing stays local for usage scenarios across all 3 locales
+  for (const q of [
+    "What if we increase usage by 150%?",
+    "What if we reduce usage to 20%?",
+    "如果用量上涨 20% 呢？",
+    "如果用量降到 20% 呢？",
+    "利用量が 20% 増加したら？",
+    "利用量を 20% に削減したら？",
+  ]) {
+    assert.equal(asksCost(q), true, q)
+  }
+})
+
+test("guardrails catch previous-period overlap, mixed currencies, and allow single native non-USD comparisons", async () => {
+  const prevOverlap = await multiModelWindow({ previousAdditive: false })
+  const overlapAsk = (await conversation(prevOverlap, "en-US")).ask
+  for (const q of [
+    "How did total spend change?",
+    "Which model had the largest cost change?",
+    "Which model had the highest spend growth rate?",
+  ]) {
+    const reply = overlapAsk(q)
+    assert.equal(reply.supported, false, q)
+    assert.match(reply.text, /overlap/i, q)
+    assert.equal(reply.chart, undefined, q)
+    assert.equal(reply.comparison, undefined, q)
+  }
+
+  const mixed = await multiModelWindow({
+    currency: "JPY",
+    previousCurrency: "USD",
+  })
+  const mixedAsk = (await conversation(mixed, "en-US")).ask
+  for (const q of [
+    "How did total spend change?",
+    "Which model had the largest cost change?",
+    "Which model had the highest spend growth rate?",
+  ]) {
+    const reply = mixedAsk(q)
+    assert.equal(reply.supported, false, q)
+    assert.match(reply.text, /JPY.*USD/, q)
+    assert.equal(reply.chart, undefined, q)
+    assert.equal(reply.comparison, undefined, q)
+  }
+
+  // Single native currency (JPY) works without calling USD converter
+  const pureJpy = await multiModelWindow({ currency: "JPY" })
+  const { t } = await conversation(pureJpy, "en-US")
+  const askJpy = (q: string) =>
+    answerCost(pureJpy, q, undefined, t, "en-US", () =>
+      assert.fail("non-USD comparison must not call USD converter")
+    )
+  const jpyMove = askJpy("Which model had the largest cost change?")
+  assert.equal(jpyMove.supported, true)
+  assert.equal(jpyMove.model, "model-c")
+  assert.match(jpyMove.text, /−JPY 60/)
+  assert.equal(jpyMove.comparison?.unit, "JPY")
+  const jpyScenario = askJpy("What if we increase model-s usage by 150%?")
+  assert.equal(jpyScenario.supported, true)
+  assert.match(jpyScenario.text, /JPY 60.*JPY 150/)
 })

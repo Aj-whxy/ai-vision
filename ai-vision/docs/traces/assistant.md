@@ -247,32 +247,46 @@ the visible calls. A range request uses two independent metrics reads with
 `include_cost=true` and the same scope validation as the numeric comparison.
 These requests need the provider's full pricing evidence and can use complete
 snapshots. Ordinary range analysis still uses the cheaper numeric requests.
-AVA computes monetary coverage from counts. Only additive, complete USD
-totals can produce a decimal difference. The chart shows amounts in that
-case and coverage otherwise. The current model list prioritizes missing
-charges, then shows at most five models. The shared
+AVA computes monetary coverage from counts. Only additive, complete,
+same-currency totals can produce a decimal difference or model spend
+comparison. Single-currency non-USD comparisons retain their native currency
+without USD display conversion, and mixed currencies cannot share a ranking or
+chart. The chart shows amounts when comparable and coverage otherwise. In
+**Range cost**, a **Rank by** selector defaults to **Current spend** and can
+re-rank across all returned model groups before taking the top five by
+**Increase**, **Decrease**, **Absolute movement** (`|current - previous|`,
+retaining the sign), or **Growth rate** (`(current - previous) / previous`),
+displaying paired non-negative **Baseline** and **Current** bars alongside
+signed deltas and growth rates via
+[CostComparisonChart](../../vfe/src/components/traces/assistant/CostComparisonChart.tsx).
+Models with a zero previous baseline are excluded from growth-rate ranking with
+an explicit explanation while still ranking normally by increase and absolute
+movement. When current pricing is partial, the default model list prioritizes
+missing charges, then shows at most five models. The shared
 [cost summary](../../vfe/src/features/model-pricing/CostSummary.tsx) identifies
 reported amounts, estimates, known subtotals and subscription equivalents.
-An unknown charge cannot establish a zero cost. Known non-USD totals and
-subtotals retain their source currency and bypass USD display conversion.
+An unknown charge cannot establish a zero cost.
 
 The [cost conversation](../../vfe/src/components/traces/assistant/costQuestions.ts)
 compares all returned model groups, including those outside the five visible
-rows. Ask “Which model contributed most to the increase?”, “What did it cost
-last period?” or “What if we reduce its current usage by 20%?”. For an
-observed change such as “Why did total cost drop by 10%?”, the answer gives
-the measured difference and percentage when available. It does not assume
-the stated drop or infer its cause. An explicit savings scenario scales the
-measured charge by a whole percentage from 1 to 100 and assumes unchanged
-rates and usage mix. The chart compares the baseline with the estimate.
-“Reduce usage by 20%” and “How much could we save with 20% less usage?”
-both leave 80% of the baseline. An increase or a target
-such as “reduce usage to 20%” requires clarification. For a ranking, specify
-the largest increase or decrease in money. An unspecified direction such
-as “largest cost change” does not produce a ranking.
-Missing prices, non-additive measurements and subscription equivalents
-cannot establish savings. Trace and session details support the
-single evidence set only.
+rows, and stays in sync with the **Rank by** selector. Ask “Which model
+contributed most to the increase?”, “Which model had the largest absolute
+movement?”, “Which model had the highest spend growth rate?”, or follow up
+with “What about by growth rate?”, “What did it cost last period?” or “What if
+we reduce its current usage by 20%?”. For an observed change such as “Why did
+total cost drop by 10%?”, the answer gives the measured difference and
+percentage when available. It does not assume the stated drop or infer its
+cause. Explicit usage scenarios scale a complete observed baseline assuming
+unchanged rates and usage mix, keep observed spend separate from estimates,
+and distinguish three forms: **reduce by `P%`** (`0–100%`), **reduce to
+`P%`** of baseline (`0–100%`), and **increase by `P%`** (`0–1000%`, allowing
+`>100%`). A complete zero observed baseline stays at zero with an explicit
+explanation distinct from missing pricing. Negative percentages, ranges, price
+changes, ambiguous phrasing such as “if usage is 20%”, and contradictory
+requests such as “save with 20% more usage” fail closed. Missing prices,
+non-additive measurements in either period, mixed currencies and subscription
+equivalents cannot establish rankings or scenario estimates. Trace and session
+details support the single evidence set only.
 
 The page, range and cost views keep separate drafts and conversations.
 Each aggregate conversation retains up to 12 turns in memory. Returning
