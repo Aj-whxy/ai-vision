@@ -7627,6 +7627,8 @@
     "results": {
       "deliveryTitle": "Delivery / Write Verification",
       "completenessTitle": "Source Completeness",
+      "zeroCount_one": "{{count}} other zero-count category",
+      "zeroCount_other": "{{count}} other zero-count categories",
       "unknown": "Unknown",
       "journalExpired": "The trace journal has expired. Imported Trace navigation and the ID export are unavailable.",
       "expiredAt": "Expired at",
