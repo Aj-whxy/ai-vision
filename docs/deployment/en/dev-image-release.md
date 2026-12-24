@@ -33,6 +33,10 @@ Cleanup runs after a successful rolling Daily publication or recovery, and when 
 
 An explicit `publish=true` manual Daily/Dev run still publishes after the same source and artifact gates. Use the separate promotion workflow to review a manual candidate and publish its frozen assets.
 
+For scheduled and manual `publish=true` Daily runs, the publisher compares the candidate's `.github/workflows` directory with the one on `develop` before writing version tags. [GitHub restricts Release creation](https://docs.github.com/en/rest/releases/releases#create-a-release) when those files differ. If only other files changed, publication keeps the verified commit. If workflows changed and the version is still unused, a separate job with `actions: write` queues one fresh run on `develop` with the same snapshot date and revision. Leave `daily_retry_version` blank on manual runs.
+
+Follow the replacement link in the original run summary. A successful dispatch only confirms queuing. The replacement verifies an already published version or repeats qualification before publishing. If workflows change again or publication has started when a change is detected, the publisher stops. Check the versioned GHCR images, Git tag and Release before retrying. Use a new revision for changed content once any version tags exist.
+
 Daily uses a fixed snapshot date. Set `snapshot_date` as `YYYYMMDD` and retain it through retries or work crossing midnight. Revision `1` omits the suffix; the next accepted snapshot for the same date uses `.2`. The version format is `0.6.0-daily.YYYYMMDD`, or `0.6.0-daily.YYYYMMDD.2` for revision 2. A rerun keeps the selected version; run ID/attempt only distinguish build identity. Changed accepted content requires a fresh Daily revision.
 
 A formal RC uses `0.6.0-rc.1` in VERSION and the matching Git tag `v0.6.0-rc.1`. Pushing that tag starts the reviewed RC workflow. Use a manual Daily/Dev branch trial when validating CI setup. Its GHCR staging tags identify the exact run and attempt.
@@ -200,6 +204,16 @@ native memory operation readback on the packaged data backend. The final `releas
 and `release-acceptance` artifacts contain the original distributed assets,
 the Personal Edition installers, manifests, archives, and verified receipts.
 Use the final acceptance for promotion and the versioned Release for downloads.
+
+For product version `0.8.1`, each native Linux job upgrades both v0.7.1 and
+v0.8.0 to the packaged candidate. Each path tests preflight refusals, recovery
+after migration failure, readiness timeout and installer interruption, and
+authenticated reads and writes after recovery, upgrade and recreation.
+The final job checks all four `personal-upgrades-<attempt>-<architecture>`
+receipts against the historical releases and candidate files. It records
+them under `personal_upgrades` in `candidate-acceptance.json`. Publication
+and retries recheck these receipts. See the
+[upgrade and recovery procedure](../../../deploy/all-in-one/README.md#upgrade-an-existing-personal-edition-instance).
 
 ## Review and promote the frozen candidate
 

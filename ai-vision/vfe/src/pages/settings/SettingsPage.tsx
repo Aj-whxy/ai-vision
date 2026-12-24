@@ -1,13 +1,17 @@
 import { writeClipboardText } from "@/lib/clipboard"
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { Navigate, useNavigate, useSearchParams } from "react-router-dom"
-import { Check, Copy, KeyRound, Pencil, X } from "lucide-react"
+import { Link, Navigate, useNavigate, useSearchParams } from "react-router-dom"
+import { ArchiveRestore, Check, Copy, KeyRound, Pencil, X } from "lucide-react"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
 import { modelConnectionsPath } from "@/features/model-connections/navigation"
+import {
+  canManageTelemetryImport,
+  telemetryImportPath,
+} from "@/features/telemetry-import/navigation"
 import { cn } from "@/lib/utils"
 import { useSpace } from "@/contexts/SpaceContext"
 import { SpaceGuard } from "@/components/error/SpaceAgentGuard"
@@ -19,7 +23,12 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Sheet, SheetContent } from "@/components/ui/sheet"
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetTitle,
+} from "@/components/ui/sheet"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   AlertDialog,
@@ -115,6 +124,13 @@ function isSuccess<T>(response: unknown): response is { code: 0; data: T } {
   )
 }
 
+type PendingSpaceNameSave = {
+  name: string
+  promise: Promise<boolean>
+}
+
+const pendingSpaceNameSaves = new Map<string, PendingSpaceNameSave>()
+
 // ── Page ──
 
 export default function SettingsPage() {
@@ -132,7 +148,7 @@ export default function SettingsPage() {
     )
   }
 
-  return <SpaceSettingsPage />
+  return <SpaceSettingsPage key={currentSpace?.id ?? ""} />
 }
 
 function ArchiveSpaceCard({
@@ -321,25 +337,44 @@ function SpaceSettingsPage() {
     2: t("spaceSettings.roles.developer"),
     3: t("spaceSettings.roles.member"),
   }
-  const { currentSpace, refreshSpaces, loading: spaceLoading } = useSpace()
+  const { currentSpace, updateSpaceName, loading: spaceLoading } = useSpace()
   const { user, loading: userLoading } = useUser()
   const queryClient = useQueryClient()
   const [searchParams] = useSearchParams()
   const spaceId = currentSpace?.id ?? ""
+  const [pendingNameSave] = useState(() => pendingSpaceNameSaves.get(spaceId))
   const [copyState, setCopyState] = useState<string | null>(null)
   const [revealModal, setRevealModal] = useState<RevealModalState | null>(null)
+  const revealOpener = useRef<HTMLButtonElement | null>(null)
 
   // inline edit state for space name
-  const [editingName, setEditingName] = useState(false)
-  const [nameValue, setNameValue] = useState("")
+  const [editingName, setEditingName] = useState(Boolean(pendingNameSave))
+  const [nameValue, setNameValue] = useState(pendingNameSave?.name ?? "")
   const [nameConfirmOpen, setNameConfirmOpen] = useState(false)
-  const [nameSaving, setNameSaving] = useState(false)
+  const [nameSaving, setNameSaving] = useState(Boolean(pendingNameSave))
+
+  useEffect(() => {
+    if (!pendingNameSave) return
+    let active = true
+    void pendingNameSave.promise.then((succeeded) => {
+      if (!active) return
+      setNameSaving(false)
+      if (succeeded) {
+        setEditingName(false)
+        setNameValue("")
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [pendingNameSave])
 
   const settingsQuery = useQuery({
     queryKey: ["settings", spaceId],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const response = await api.get<{ code: number; data: SpaceSettings }>(
-        `/spaces/${spaceId}/settings`
+        `/spaces/${spaceId}/settings`,
+        { signal }
       )
       if (!isSuccess<SpaceSettings>(response) || !response.data) {
         throw new Error(t("error.pageLoadFailed"))
@@ -396,7 +431,8 @@ function SpaceSettingsPage() {
 
   const handleRevealCredential = async (
     credentialId: number,
-    title: string
+    title: string,
+    trigger: HTMLButtonElement
   ) => {
     try {
       const response = await api.post<{
@@ -405,6 +441,8 @@ function SpaceSettingsPage() {
         message?: string
       }>(`/spaces/${spaceId}/credentials/${credentialId}/reveal`)
       if (response.code === 0 && response.data) {
+        if (!trigger.isConnected) return
+        revealOpener.current = trigger
         setRevealModal({
           title,
           credential: response.data,
@@ -462,6 +500,7 @@ function SpaceSettingsPage() {
   )
 
   const handleStartEditName = () => {
+    if (nameSaving) return
     setNameValue(settings?.name || "")
     setEditingName(true)
   }
@@ -472,7 +511,8 @@ function SpaceSettingsPage() {
   }
 
   const handleSaveName = () => {
-    if (nameConfirmOpen) return
+    if (nameConfirmOpen || nameSaving || pendingSpaceNameSaves.has(spaceId))
+      return
     const trimmed = nameValue.trim()
     if (!trimmed) {
       toast.error(t("spaceSettings.page.emptyName"))
@@ -490,27 +530,52 @@ function SpaceSettingsPage() {
   }
 
   const executeNameSave = async () => {
+    if (nameSaving || pendingSpaceNameSaves.has(spaceId)) return
+    const targetSpaceId = spaceId
     const trimmed = nameValue.trim()
-    setNameSaving(true)
     setNameConfirmOpen(false)
-    try {
-      const res = await api.patch<{ code: number; message?: string }>(
-        `/spaces/${spaceId}/settings`,
-        { name: trimmed }
-      )
-      if (res.code === 0) {
-        toast.success(t("spaceSettings.page.nameUpdated"))
-        setEditingName(false)
-        queryClient.invalidateQueries({ queryKey: ["settings", spaceId] })
-        refreshSpaces()
-      } else {
+    setNameSaving(true)
+    const savePromise = (async () => {
+      try {
+        const res = await api.patch<{ code: number; message?: string }>(
+          `/spaces/${targetSpaceId}/settings`,
+          { name: trimmed }
+        )
+        if (res.code === 0) {
+          toast.success(t("spaceSettings.page.nameUpdated"))
+          updateSpaceName(targetSpaceId, trimmed)
+          queryClient.setQueryData<unknown>(
+            ["settings", targetSpaceId],
+            (current: unknown) =>
+              isSuccess<SpaceSettings>(current)
+                ? { ...current, data: { ...current.data, name: trimmed } }
+                : current
+          )
+          queryClient.invalidateQueries({
+            queryKey: ["settings", targetSpaceId],
+          })
+          return true
+        }
         toast.error(res.message || t("spaceSettings.page.updateFailed"))
+        return false
+      } catch (err) {
+        const msg = extractServerMessage(err)
+        toast.error(msg || t("spaceSettings.page.networkError"))
+        return false
       }
-    } catch (err) {
-      const msg = extractServerMessage(err)
-      toast.error(msg || t("spaceSettings.page.networkError"))
-    } finally {
-      setNameSaving(false)
+    })()
+    pendingSpaceNameSaves.set(targetSpaceId, {
+      name: trimmed,
+      promise: savePromise,
+    })
+    const succeeded = await savePromise
+    if (pendingSpaceNameSaves.get(targetSpaceId)?.promise === savePromise) {
+      pendingSpaceNameSaves.delete(targetSpaceId)
+    }
+    setNameSaving(false)
+    if (succeeded) {
+      setEditingName(false)
+      setNameValue("")
     }
   }
 
@@ -603,6 +668,32 @@ function SpaceSettingsPage() {
       </CardContent>
     </Card>
   )
+
+  const historicalImportCard =
+    settings &&
+    canManageTelemetryImport({
+      role: myRole,
+      permissions: settings.permissions,
+    }) && (
+      <Card>
+        <CardContent className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+          <div className="space-y-1">
+            <h3 className="flex items-center gap-2 font-medium">
+              <ArchiveRestore className="size-4" aria-hidden="true" />
+              {t("telemetryImport.title")}
+            </h3>
+            <p className="text-sm text-muted-foreground">
+              {t("telemetryImport.settingsDescription")}
+            </p>
+          </div>
+          <Button asChild variant="outline">
+            <Link to={telemetryImportPath(spaceId)}>
+              {t("telemetryImport.settingsOpen")}
+            </Link>
+          </Button>
+        </CardContent>
+      </Card>
+    )
 
   // ── Business space: 3-layer layout ──
   const businessInfoContent = (
@@ -750,6 +841,8 @@ function SpaceSettingsPage() {
         copyState={copyState}
       />
 
+      {historicalImportCard}
+
       {settings?.can_archive && (
         <ArchiveSpaceCard
           key={`archive-${spaceId}`}
@@ -876,6 +969,7 @@ function SpaceSettingsPage() {
         onCopy={(text, key) => copyText(text, key)}
         copyState={copyState}
       />
+      {historicalImportCard}
     </div>
   )
 
@@ -922,6 +1016,13 @@ function SpaceSettingsPage() {
           onOpenChange={(open) => !open && setRevealModal(null)}
         >
           <SheetContent
+            onCloseAutoFocus={(event) => {
+              const trigger = revealOpener.current
+              revealOpener.current = null
+              if (!trigger?.isConnected) return
+              event.preventDefault()
+              trigger.focus({ preventScroll: true })
+            }}
             side="right"
             className="w-full max-w-[560px] overflow-y-auto p-0"
             showCloseButton={false}
@@ -935,17 +1036,18 @@ function SpaceSettingsPage() {
                         <KeyRound className="size-4" />
                         {t("spaceSettings.credentials.title")}
                       </div>
-                      <h3 className="mt-2 text-xl font-medium">
+                      <SheetTitle className="mt-2 text-xl font-medium">
                         {revealModal.title}
-                      </h3>
-                      <p className="mt-1 text-sm text-muted-foreground">
+                      </SheetTitle>
+                      <SheetDescription className="mt-1">
                         {t("spaceSettings.page.secretHint")}
-                      </p>
+                      </SheetDescription>
                     </div>
                     <Button
                       variant="ghost"
                       size="icon"
                       className="size-9 shrink-0 rounded-full"
+                      aria-label={t("common.close")}
                       onClick={() => setRevealModal(null)}
                     >
                       <X className="size-4" />

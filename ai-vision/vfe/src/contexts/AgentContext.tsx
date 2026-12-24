@@ -22,6 +22,7 @@ import {
   getAgentProductFromSearch,
   getAgentUuidFromDashboardPath,
   getAgentUuidFromSearch,
+  getScopedNativeTraceAgentUuid,
   setAgentProductInSearch,
   shouldSyncAgentUrl,
 } from "@/agents/lib/agentDashboardRoute"
@@ -62,13 +63,15 @@ export interface AgentType {
   sort_order?: number
 }
 
+type DisabledAgents = NonNullable<V2SpaceAgentsResponse["disabled_agents"]>
+
 type AgentContextState = {
   agents: Agent[]
   agentTypes: AgentType[]
   currentAgent: Agent | null
   loading: boolean
   error: string | null
-  disabledAgents: { uuid: string; agent_product: string }[]
+  disabledAgents: DisabledAgents
   switchAgent: (agent: Agent | null) => void
   refreshAgents: (options?: AgentRefreshOptions) => Promise<Agent[] | undefined>
 }
@@ -199,9 +202,7 @@ export function AgentProvider({ children }: { children: ReactNode }) {
   const [initialized, setInitialized] = useState(false)
   const [errorKey, setError] = useState<string | null>(null)
   const error = errorKey ? t(errorKey) : null
-  const [disabledAgents, setDisabledAgents] = useState<
-    { uuid: string; agent_product: string }[]
-  >([])
+  const [disabledAgents, setDisabledAgents] = useState<DisabledAgents>([])
   const lastSyncedAgent = useRef<string | null>(null)
   const pendingAgentSelection = useRef<string | null | undefined>(undefined)
   const spaceSwitchRef = useRef(false)
@@ -571,6 +572,10 @@ export function AgentProvider({ children }: { children: ReactNode }) {
     const currentUrlAgent = getAgentProductFromSearch(location.search)
     const currentUrlUuid = getAgentUuidFromSearch(location.search)
     const currentUrlIdentity = currentUrlUuid || currentUrlAgent
+
+    // A scoped detail may outlive its Agent. Keep that URL for access checks.
+    if (getScopedNativeTraceAgentUuid(location.pathname, location.search))
+      return
 
     if (urlIdentity === currentUrlIdentity) {
       lastSyncedAgent.current = urlIdentity
