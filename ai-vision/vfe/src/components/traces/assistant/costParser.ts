@@ -1,11 +1,34 @@
 import {
-  byModel,
-  modelWords,
   relativeRank,
   superlative,
   type CostRankMode,
   type GrowthDirection,
 } from "./aggregateTypes.ts"
+
+export type SpendIntent = "measurement" | "cost" | "payment" | "unknown"
+
+export type CostScope =
+  | "all_models"
+  | "ranked_model"
+  | "previous_model"
+  | "named_model"
+  | "implicit"
+  | "ambiguous"
+
+export type CostMeasure =
+  | "total_spend"
+  | "spend_change"
+  | "current_spend"
+  | "coverage"
+  | "gaps"
+  | "usage_scenario"
+  | "none"
+
+export type ChangeDirection = "increase" | "decrease" | "undirected" | "none"
+
+export type CostBasis = "monetary" | "percentage" | "none"
+
+export type UsageMode = "hypothetical" | "observed_premise" | "none"
 
 export type ScenarioKind = "reduceBy" | "reduceTo" | "increaseBy"
 
@@ -20,8 +43,6 @@ export type RankRequest = {
   growthDirection?: GrowthDirection
 }
 
-export type ChangeDirection = "increase" | "decrease" | "undirected" | "none"
-
 export type UsageClauseKind = "hypothetical" | "historical_premise" | "none"
 
 export type ParsedUsageClause = {
@@ -33,9 +54,29 @@ export type ParsedUsageClause = {
   routesToCost: boolean
   /** True when a historical/observed question mentions usage as an unverified premise. */
   hasUsagePremise: boolean
+  /** True when the matched usage-scaling clause itself specifies an all-models population (e.g. "overall usage", "usage across all models"). */
+  allModelsInClause: boolean
 }
 
 export type ParsedCostIntent = {
+  /** Authoritative local billing route shared by Q&A routing (costIntent.ts) and Cost answering (costQuestions.ts). */
+  billingRoute: SpendIntent
+  /** True whenever Q&A must keep this question on the local Cost path with zero model requests. */
+  routesToCost: boolean
+  /** True when the question asks in terms of charges, bills, or payments so recorded spend replies distinguish from an actual account debit. */
+  asksBillingCharge: boolean
+
+  // Orthogonal semantic fields
+  scope: CostScope
+  measure: CostMeasure
+  direction: ChangeDirection
+  basis: CostBasis
+  usageMode: UsageMode
+  ranking: RankRequest | null
+  modeSwitch: RankRequest | null
+  ambiguousRanking: boolean
+
+  // Supporting signals derived from the same parse
   coverage: boolean
   gaps: boolean
   asksWhy: boolean
@@ -43,30 +84,358 @@ export type ParsedCostIntent = {
   priorPeriod: boolean
   currentPeriod: boolean
   refersPrevious: boolean
+  /** True only when population scope is explicitly all-models (never triggered by a measure modifier like "total spend" on a single/ranked model). */
   overallScope: boolean
+  explicitAllModels: boolean
+  hasTotalModifier: boolean
   mentionsUsage: boolean
   asksChange: boolean
   hasRelative: boolean
   hasFastestGrowth: boolean
   hasCurrentSpend: boolean
-  direction: ChangeDirection
-  modeSwitch: RankRequest | null
-  ranking: RankRequest | null
-  ambiguousRanking: boolean
   rankedTarget: boolean
   usageClause: ParsedUsageClause
   /** Question text with any matched usage-scenario clause masked out so target/ranking cues do not collide with the scenario verb or percentage. */
   targetText: string
+  /** Resolved model ID populated by enrichCostIntent() after model matching, without re-parsing. */
+  resolvedModel?: string
+  /** Masked question text (matched model ID removed) populated by enrichCostIntent(). */
+  maskedQuestion?: string
+}
+
+// ============================================================================
+// 1. Authoritative Chinese & multilingual spend/payment/measurement classifier
+// ============================================================================
+
+// A billing period ("in the last 24 hours") or a billed item ("on input
+// tokens") doesn't say what was spent. Only exempt explicit measurements.
+const englishTokens = "(?:(?:input|output|reasoning) )?tokens?"
+const spendUnit = `(?:time|duration|hours?|minutes?|seconds?|milliseconds?|ms|${englishTokens})`
+const measuredSpend = new RegExp(
+  [
+    `\\bhow (?:long|(?:many|much) (?:[a-z]+ )?${spendUnit})\\b`,
+    `\\b${spendUnit} (?:(?:was|were|is|are|been) )?spent\\b`,
+    `\\b(?:spend(?:ing)?|spent) (?:(?:the most|the least|more|less|fewer) |\\d+(?:\\.\\d+)?\\s*)?${spendUnit}\\b`,
+  ].join("|"),
+  "i"
+)
+
+const numeral =
+  /[零〇一二两三四五六七八九十百千万亿]+(?:几[十百千万亿]?)?|\d+(?:,\d{3})*(?:\.\d+)?[百千万亿k]?/i
+const count = `(?:多长|半|点|这么多|那么多|好多|不少|上[百千万亿]|(?:多少|好几|几|数)[十百千万亿k]?|${numeral.source})多?`
+const leadingCount = new RegExp(`^${count}`, "i")
+const duration = /^(?:时间|多久|(?:个[半多]?)?(?:毫秒|秒|分钟|小时|钟头|星期))/
+const tokenCount = new RegExp(
+  `^[个枚]?(?:输入(?:和?输出)?|输出|推理|模型|总|缓存(?:命中|读取|写入)?)?(?:${englishTokens}\\b|令牌|词元)`,
+  "i"
+)
+// A token unit can qualify a charge (Token 的调用费). Only inspect the
+// adjacent noun, keeping verbs like 耗费 and 费时 out of the fee match.
+const tokenCharge =
+  /^的?(?:金额|款|钱(?!包)|(?:[a-z]+\s*)?\p{Script=Han}{0,3}(?<![免浪耗消])费(?![时力了]|接口|模块))/iu
+const otherCount =
+  /^(?:天|个[半多]?月|次|笔|条|元素|元数据|分(?!钱)|[个枚]?(?:百分点|积分|配额|字节|[kmgt]?b\b)|%)/i
+
+const payment = /实际付款?|付款|实付|扣款|扣费/
+const account = /账户|余额/
+const transfer = `${payment.source}|支付|付[了钱]|(?<debit>(?<!折)扣[除减掉]?)`
+const spending = "花费|花了|耗资|收费|折合"
+const amountQuestion =
+  /(?:^|:|请问|实际|总共|它的|调用的?)(?:总|合计|结算|消费)?金额/m
+const qualifiers =
+  "(?:金额|是不是|是否|[了的是为约近要:]|大约|大概|超过|不到|一共|总共|整整)*"
+const action = `(?:(?<payment>${transfer})|${spending}|${amountQuestion.source})${qualifiers}`
+const actions = new RegExp(action, "gm")
+const beforeAmount = new RegExp(action + "$")
+const currency = "人民币|[美欧日]元|美金|美分|港币|USD|RMB|CNY"
+const currencyUnit = `${currency}|[个块分角毛]?钱(?!包)|[元块毛角]`
+const amounts = new RegExp(
+  `(?:([¥$]|${currency})\\s*)?(${count})` +
+    `(?:\\s*(?:(${currencyUnit})|\\(\\s*(${currencyUnit})\\s*\\)))?`,
+  "gi"
+)
+
+// 个 alone cannot distinguish 个钱 from 个字符. 元 and 块 can also start
+// non-monetary units such as 二元组 and 两块 GPU.
+const countedNoun =
+  /^(?:个(?:字符|商品)|元(?:素|数据|组|特征|索引|运算|分类|表达式)|块(?:[a-z]|磁盘|显卡|硬盘|显存|内存))/i
+
+// Bare 元 or 块 needs a price context when it could mean a count.
+function moneyUnit(
+  unit: string,
+  countText: string,
+  after: string,
+  context: boolean
+) {
+  if (countedNoun.test(unit + after)) return false
+  if (unit === "元")
+    return context || !/^[一二三四五六七八九几点]$/.test(countText)
+  return unit.length > 1 || unit === "钱" || context
+}
+
+// An integer $1 can be a shell parameter or regex capture, even in a
+// question about a payment API. Require a price or a direct spending verb.
+function dollarAction(before: string, after: string, debit: boolean) {
+  if (debit) return true
+  const verb = before.match(beforeAmount)
+  if (!verb) return false
+  return !verb.groups?.debit || /^[吗呢]?$/.test(after)
+}
+
+function standaloneAmount(before: string, unit: string, after: string) {
+  if (!/^(?:合计|一共|总共|共)?$/.test(before)) return false
+  // 两块五 and 两块半 can stand alone. 两块 5GB still has a unit after the digit.
+  const rest =
+    unit === "块" ? after.replace(/^[半一二三四五六七八九0-9]/, "") : after
+  return /^(?:$|左右|还是|是?从|以[上下]|[了呢吗吧啊呀对够整钱多])/.test(rest)
+}
+
+function isMoney(match: RegExpExecArray, paid: boolean) {
+  const [text, prefix, number, bareUnit, parenthesizedUnit] = match
+  const unit = bareUnit ?? parenthesizedUnit
+  if (!prefix && !unit) return false
+  const { input, index } = match
+  const before = input.slice(input.lastIndexOf("\n", index) + 1, index)
+  const after = input.slice(index + text.length).split("\n", 1)[0]
+  if (standaloneAmount(before, unit, after)) return true
+  if (prefix)
+    return (
+      prefix !== "$" ||
+      number.includes(".") ||
+      dollarAction(before, after, paid && account.test(input))
+    )
+  const context = paid || beforeAmount.test(before)
+  return moneyUnit(unit, number, after, context)
+}
+
+function asksAmount(act: string, quantity: string, unit: string) {
+  if (act.endsWith("付钱")) return true
+  if (act.startsWith("花费") && !quantity) return true
+  if (payment.test(act)) return !!quantity || /^[吗呢]$/.test(unit)
+  if (quantity === "多少")
+    return /^(?:$|来着|左右|[呢吗吧啊呀对才算合够能可要还都这:])/.test(unit)
+  return (
+    !!quantity && !act.includes("金额") && /^[呢吗吧啊呀对]{0,2}$/.test(unit)
+  )
+}
+
+function compact(text: string) {
+  // Keep the boundary in both 多少 Token and 多少 请给出明细.
+  return text.replace(/\s+/g, " ").replace(/(?<![a-z]|多少) /gi, "")
+}
+
+function followingUnit(suffix: string) {
+  // A unit can span lines or be enclosed in parentheses after NFKC.
+  const rest = suffix.trimStart()
+  const text = rest.includes("\n") ? compact(rest) : rest
+  const end = text.startsWith("(") ? text.indexOf(")") : -1
+  if (end < 0) return text
+  // Keep any fee noun after the closing parenthesis separate from the unit.
+  return text.slice(1, end).trim() + " " + text.slice(end + 1)
+}
+
+function actionIntent(match: RegExpExecArray): SpendIntent {
+  const act = match[0]
+  const tail = match.input.slice(match.index + act.length).trimStart()
+  const quantity = tail.match(leadingCount)?.[0] ?? ""
+  const suffix = tail.slice(quantity.length)
+  const unit = followingUnit(suffix)
+  const tokens = unit.match(tokenCount)?.[0]
+  if (tokens)
+    return tokenCharge.test(unit.slice(tokens.length).trimStart())
+      ? "cost"
+      : "measurement"
+  if (duration.test(unit)) return "measurement"
+  if (quantity && otherCount.test(unit)) return "measurement"
+  if (/^钱(?!包)/.test(unit)) return "cost"
+  if (match.groups?.debit) {
+    if (!account.test(match.input)) return "unknown"
+    // A balance deduction asks for money unless the unit identifies a count.
+    if (quantity === "多少")
+      return countedNoun.test(unit) ? "measurement" : "cost"
+  }
+  // Only a recognized unit can continue an amount question across whitespace.
+  const attached = suffix.split(/\s/, 1)[0]
+  return asksAmount(act, quantity, attached) ? "cost" : "unknown"
+}
+
+// A bare verb in a field name such as 支付接口 is not a payment.
+function paymentAction(match: RegExpExecArray, kind: SpendIntent) {
+  const verb = match.groups?.payment
+  if (!verb) return false
+  if (match[0] !== verb || kind === "cost" || account.test(match.input))
+    return true
+  const tail = match.input.slice(match.index + verb.length).trimStart()
+  return !tail || tail.search(amounts) === 0
+}
+
+// A transfer verb alone might describe a deduction of tokens or records.
+// Collect evidence for a payment and for money independently of word order.
+function clauseEvidence(clause: string) {
+  let measured = false
+  let paid = false
+  let money = false
+  for (const match of clause.matchAll(actions)) {
+    const kind = actionIntent(match)
+    if (kind === "measurement") measured = true
+    else if (paymentAction(match, kind)) paid = true
+    if (kind === "cost") money = true
+  }
+  if (Array.from(clause.matchAll(amounts)).some((m) => isMoney(m, paid))) {
+    money = true
+    // A trace total cannot establish the amount of a business record.
+    if (clause.includes("金额") && !amountQuestion.test(clause)) paid = true
+  }
+  return { measured, paid, money }
+}
+
+function chineseIntent(question: string): SpendIntent {
+  if (!/\p{Script=Han}/u.test(question)) return "unknown"
+  const text = question.normalize("NFKC").split(/\r?\n/).map(compact).join("\n")
+  // Preserve decimal points and thousands separators in 1,000.50.
+  const clauses = text
+    .split(/[。!?;]|(?<!\d),|,(?!\d{3}(?!\d))|\.(?!\d)/)
+    .map(clauseEvidence)
+  if (clauses.some((c) => c.money))
+    return clauses.some((c) => c.paid) ? "payment" : "cost"
+  return clauses.some((c) => c.measured) ? "measurement" : "unknown"
+}
+
+// Mask non-billing idioms and technical service/operational names before
+// evaluating active/passive billing verbs (charge/charged/bill/billed/pay/paid).
+const enNonBillingIdioms =
+  /\b(?:in|take|took|taking|put)\s+charge\b|\b(?:battery|phone|laptop|device|tablet|watch|car|vehicle|ev|headphones?|earbuds?|controller|power\s*bank|capacitor|cell)\b[^?.!]{0,24}\bcharg(?:e|es|ed|ing)\b|\bcharg(?:e|es|ed|ing)\b[^?.!]{0,24}\b(?:battery|phone|laptop|device|tablet|watch|car|vehicle|ev|headphones?|earbuds?|controller|power\s*bank|capacitor|cell)\b|\b(?:electric(?:al)?|positive|negative|static|net|surface|ion)\s+charges?\b|\bcharge\s+(?:level|state|cycle|capacity|density|carrier)\b|\bcharged\s+with\b|\bcharg(?:e|es|ed|ing)\s+(?:ahead|forward|at|into)\b|\b(?:(?:the|a|this|that|our|my|their|credit\s+card|card|stripe|api)\s+)?charge\s+(?:fail(?:ed|s|ing)?|succeed(?:ed|s|ing)?|timed?\s+out|error(?:ed)?|declin(?:ed|es)|reject(?:ed|s)|pend(?:ing|ed)|retri(?:ed|es)|process(?:ed|ing)?|complet(?:ed|es))\b|\bbill\s+of\s+(?:materials|lading|rights|sale|health|exchange)\b|\bpay(?:ing|s)?\s+attention\b|\bpaid\s+attention\b|\bpay(?:ing|s)?\s+off\b|\bpaid\s+off\b|\b(?:billing|charge|payment)[-_ ]?(?:api|service|endpoint|module|webhook|worker|job|error|failure|exception|timeout|bug|issue|crash|outage|handler|flow|pipeline|system|status|code)\b/gi
+
+const cjkNonBillingIdioms =
+  /(?:課金|請求|支払[い]?|決済)\s*(?:API|サービス|エンドポイント|モジュール|システム|エラー|障害|失敗|タイムアウト|処理|Webhook)|(?:计费|收费|账单|支付|付款)\s*(?:API|接口|服务|模块|系统|报错|失败|错误|超时|异常)/gi
+
+const enDirectCostKeywords =
+  /\b(?:costs?|prices?|pricing|unpriced|expensive|savings|save money|money spent|dollars?|usd|cny|jpy|eur)\b/i
+
+const enBillNounOrVerb =
+  /\b(?<![a-z0-9_-])(?:bills?|billed|billing)(?![a-z0-9_-])\b/i
+
+// Active & passive English billing verbs for charge / bill / pay.
+const enActivePassiveBillingVerb = new RegExp(
+  [
+    `\\bhow\\s+much\\b[^?.!]*\\b(?:(?:over)?charg(?:e|es|ed|ing)|bill(?:s|ed|ing)?|pay(?:s|ing)?|paid)\\b`,
+    `\\b(?:what|which)\\b[^?.!]*\\b(?:(?:over)?charg(?:e|es|ed|ing)|bill(?:s|ed|ing)?|pay(?:s|ing)?|paid)\\b`,
+    `\\b(?:were|was|are|is|did|do|does|will|would|can|could|have|has|had|got|get)\\b[^?.!]{0,40}\\b(?:(?:over)?charg(?:e|ed|ing)|bill(?:ed|ing)|pay(?:ing)?|paid)\\b`,
+    `\\b(?:over)?charg(?:e|es|ed|ing)\\s+(?:us|me|you|them|for\\b|per\\b|\\$|\\d)`,
+    `\\b(?:amount|total|sum|fee|fees)\\s+(?:charged|billed|paid)\\b`,
+    `\\b(?:charged|billed|paid)\\s+(?:amount|total|fee|fees|for\\b|\\$|\\d)`,
+    `\\b(?:total|model|api|token|usage|trace|session|provider|vendor|extra|additional|hidden|unknown|missing|known|reported|estimated|actual|final|monthly|daily|any|the|our|my|their|these|those|this)\\s+charges?\\b`,
+    `\\bcharges?\\s+(?:for|on|of|in|from|per|were|was|are|is|total|amount|breakdown|summary|increase|decrease|change|drop|rise|spike)\\b`,
+  ].join("|"),
+  "i"
+)
+
+const enBillingPayPattern =
+  /\bhow\s+much\b[^?.!]*\b(?:pay|paid|paying|charg(?:e|es|ed|ing)|bill(?:s|ed|ing)?)\b|\b(?:what\b[^?.!]*|will|would|did|do|can|could|were|was|are|have|has)\s+(?:we|i|they)\s+(?:be(?:ing)?\s+)?(?:pay|paid|paying|charg(?:e|ed|ing)|bill(?:ed|ing))\b/i
+
+const cjkCostKeywords =
+  /费用|成本|总额|价格|定价|计费|计价|缺价|单价|账单|多少钱|省多少钱|最贵|开销|人民币|(?:美|欧|日)元|[能可]省多少|費用|料金|コスト|課金|いくら|何円|請求(?:額|金額|され|された)|支払(?:い)?金額|支払った(?:金額|費用|額)|(?:どのくらい|どれくらい)(?:請求|支払|払|課金)|増加額|減少額/i
+
+const zhFeeQuestionPattern =
+  /花钱|(?:怎么|如何|按什么|是否)收费|收费(?:吗|标准)|被收了多少(?:钱|费)?(?!\s*[条个件次份笔])|收了(?:我们|我)多少钱?|(?:^|[\s\p{P}])(?:总|合计|结算|消费)?金额[呢啊呀吗]?[？?]/u
+
+const cjkBillingChargePattern =
+  /账单|(?:怎么|如何|按什么|是否)收费|收费(?:多少|吗|标准)|收了(?:我们|我)?多少|被收了|請求(?:額|金額|され|された|は|が)|課金(?:額|され|された)|支払(?:い)?金額|支払った(?:金額|費用|額)|(?:いくら|どのくらい|どれくらい)(?:払|支払|請求|課金)/i
+
+function classifyBillingRoute(
+  question: string,
+  usageClause: ParsedUsageClause
+): {
+  billingRoute: SpendIntent
+  asksBillingPay: boolean
+  asksBillingCharge: boolean
+} {
+  const enSanitized = question.replace(enNonBillingIdioms, " ")
+  const cjkSanitized = question.replace(cjkNonBillingIdioms, " ")
+  const enChargeOrBill =
+    enBillNounOrVerb.test(enSanitized) ||
+    enActivePassiveBillingVerb.test(enSanitized)
+  const asksBillingPay = enBillingPayPattern.test(enSanitized)
+  const asksBillingCharge =
+    enChargeOrBill || cjkBillingChargePattern.test(cjkSanitized)
+
+  const zh = chineseIntent(question)
+  if (zh === "payment" || zh === "cost") {
+    return { billingRoute: zh, asksBillingPay, asksBillingCharge }
+  }
+  if (usageClause.routesToCost || asksBillingPay) {
+    return { billingRoute: "cost", asksBillingPay, asksBillingCharge }
+  }
+  if (
+    cjkCostKeywords.test(cjkSanitized) ||
+    zhFeeQuestionPattern.test(cjkSanitized)
+  ) {
+    return { billingRoute: "cost", asksBillingPay, asksBillingCharge }
+  }
+  if (enDirectCostKeywords.test(enSanitized) || enChargeOrBill) {
+    return { billingRoute: "cost", asksBillingPay, asksBillingCharge }
+  }
+  if (/\b(?:spend(?:ing)?|spent)\b/i.test(enSanitized)) {
+    const compactEn = enSanitized.replace(/\s+/g, " ")
+    if (!measuredSpend.test(compactEn)) {
+      return { billingRoute: "cost", asksBillingPay, asksBillingCharge }
+    }
+    return { billingRoute: "measurement", asksBillingPay, asksBillingCharge }
+  }
+  if (measuredSpend.test(enSanitized.replace(/\s+/g, " "))) {
+    return { billingRoute: "measurement", asksBillingPay, asksBillingCharge }
+  }
+  return { billingRoute: zh, asksBillingPay, asksBillingCharge }
+}
+
+// ============================================================================
+// 2. Orthogonal scope, measure, direction, basis, and usage-modality patterns
+// ============================================================================
+
+// Boundary-safe model noun matcher so identifier tokens like "model-a" or
+// "model-c" never trigger single-model ranking selectors before model masking.
+const standaloneModelWords =
+  /模型|モデル|(?<![a-z0-9_/@:-])\b(?:models?|llms?)\b(?![-/_:@][a-z0-9])/i
+
+function byStandaloneModel(text: string): boolean {
+  return (
+    standaloneModelWords.test(text) &&
+    (superlative.test(text) ||
+      /哪(?:个|些)模型|(?:[各每]个?|按|分)模型|排行|排名|分布|モデル別|どのモデル|大きいモデル|各モデル|\b(?:(?:which|each|by|across|per)\s+(?:models?|llms?)|rank\w*|breakdown)\b/i.test(
+        text
+      ))
+  )
 }
 
 const priorPattern =
-  /上(?:一|个|一个)?(?:期|时段|周期|时间段)|前一时段|前期|前の期間|前回|直前|\b(?:previous|last|prior|before)\b/i
+  /上(?:一|个|一个)?(?:期|时段|周期|时间段)|前一时段|前期|前の期間|前回|直前|(?<![a-z0-9_/@:-])\b(?:previous|last|prior|before)\b(?![-/_:@][a-z0-9])/i
 const currentPattern =
-  /本期|当前|这(?:个|一)?时段|今期|今回|現在|\b(?:current|now|this)\b/i
+  /本期|当前|这(?:个|一)?时段|今期|今回|現在|(?<![a-z0-9_/@:-])\b(?:current|now|this\s+(?:period|window|range|time))\b(?![-/_:@][a-z0-9])/i
 const refersPattern =
-  /它|该模型|这个模型|那个模型|其中|该项|これ|それ|そのモデル|\b(?:it|its|that model|this model|that one)\b/i
-const overallPattern =
-  /全[部体]|合计|总费用|总成本|合計|総費用|overall|total|all models/i
+  /它|该模型|这个模型|那个模型|其中|该项|これ|それ|そのモデル|(?<![a-z0-9_/@:-])\b(?:it|its|that model|this model|that one)\b(?![-/_:@][a-z0-9])/i
+const nonModelHyphenated =
+  /\b(?:year-over-year|period-over-period|per-model|hour-by-hour|what-if|top-\d+|p-?95|un[- ]?priced|non-billable|fastest-growing|highest-spend|highest-cost|growth-rate|zero-baseline|non-zero|all-models)\b/gi
+
+function hasSyntacticModelToken(text: string): boolean {
+  const cleaned = text.replace(nonModelHyphenated, " ")
+  return (
+    /\b[a-z]+\d[a-z0-9._-]*\b/i.test(cleaned) ||
+    /\b\d+(?:\.\d+)?[-/_:][a-z][a-z0-9._:/-]*\b/i.test(cleaned) ||
+    /\b[a-z][a-z0-9]*[/_:-][a-z0-9][a-z0-9._:/-]*\b/i.test(cleaned)
+  )
+}
+
+// Explicit all-models population scope vs summary/total measure modifiers.
+// "total" / "总" / "合計" modify the measure (e.g. "highest total spend growth
+// percentage" or "model-c's actual total cost change") and only imply
+// all-models scope when NO single-model target or ranking selector is present.
+const explicitAllModelsPattern =
+  /全部模型|所有模型|全モデル|すべてのモデル|\b(?:all\s+models|across\s+all\s+models|every\s+model)\b/i
+const allModelsUsageClausePattern =
+  /全部模型|所有模型|整体(?:用量|利用量|使用量)|总体(?:用量|利用量|使用量)|全モデル|すべてのモデル|全体の?(?:利用|使用)量|\b(?:all\s+models|across\s+all\s+models|every\s+model|overall\s+usage)\b/i
+const totalModifierPattern =
+  /全[部体]|整体|总体|合计|总费用|总成本|总花费|总支出|总(?:用量|利用量|使用量)|合計|総費用|総コスト|総(?:利用|使用)量|合計(?:利用|使用)量|全体|\b(?:overall|total|entire\s+(?:period|window|range))\b/i
+
 const whyPattern =
   /为什么|为何|原因|なぜ|理由|why|drove|driver|contribut|贡献|拉动|推动/i
 const coveragePattern = /覆盖|已知|计价率|判明|カバー|coverage|known costs/i
@@ -74,10 +443,11 @@ const gapsPattern =
   /[缺漏]|未知|[没未][^。！？?]{0,16}[价費]|定价|配置|不明|未設定|未計上|unpriced|unknown|un[- ]?priced|missing|no pric|not priced/i
 
 const usageWord = /用量|利用量|使用量|\busage\b/i
-const enBillingPayPattern =
-  /\bhow\s+much\b[^?.!]*\b(?:pay|paid|paying)\b|\b(?:what\b[^?.!]*|will|would|did|do|can|could)\s+(?:we|i)\s+pay\b/i
+const costTopicWord =
+  /费用|花费|成本|支出|账单|收费|金额|多少钱|費用|コスト|料金|請求|増加額|減少額|\b(?:costs?|spend(?:ing)?|spent|prices?|pricing|bills?|billed|billing|charges?|charged|charging|pay|paid|paying|savings|dollars?|usd|cny|jpy|eur)\b/i
+
 const fastestGrowthPattern =
-  /\b(?:fastest[- ]growing|grew\s+(?:the\s+)?fastest|fastest\s+(?:cost\s+|spend(?:ing)?\s+)?growth)\b|增长最快|增速最快|涨得最快|伸び率が最も高い|最も伸びた/i
+  /\b(?:fastest[- ]growing|grew\s+(?:the\s+)?fastest|fastest\s+(?:(?:total|overall)\s+)?(?:cost\s+|spend(?:ing)?\s+)?growth)\b|增长最快|增速最快|涨得最快|伸び率が最も高い|最も伸びた/i
 const rankCuePattern =
   /\b(?:rank(?:ed|ing)?|sort(?:ed|ing)?|order(?:ed|ing)?|switch|view)\s+by\b|\b(?:what|how)\s+about\s+by\b|^(?:by|now\s+by)\s+|按.{0,12}(?:排序|排名|排行|看|呢|比较)|换按|改为按|(?:増加率|減少率|変化率|増減率|絶対変動|増加額|減少額|現在の費用)(?:順|では|で比較|で並べ替)/i
 
@@ -90,50 +460,71 @@ const enDecreaseStem =
 const enUndirectedStem =
   "chang\\w*|movement|swing\\w*|shift\\w*|differenc\\w*|delta|varianc\\w*|fluctuat\\w*"
 const enRateStem = "rate|percent\\w*|relative"
-const enNotLevelFollow = `(?!\\s+(?:${enIncreaseStem}|${enDecreaseStem}|${enUndirectedStem}|${enRateStem}))`
+const enNotLevelFollow = `(?!\\s+(?:${enIncreaseStem}|${enDecreaseStem}|${enUndirectedStem}|${enRateStem}|absolute|negative|positive))`
 
 const absoluteModifierPattern = /\babsolute\b|绝对|絶対/i
+
+// Negative-sign growth compounds ("negative growth rate", "负增长率",
+// "マイナス成長") express a decrease direction, so mask them before checking
+// increase stems to avoid false increase+decrease collision.
+const negativeGrowthCompoundPattern =
+  /\bnegative\s+(?:(?:cost|spend(?:ing)?|total|overall|absolute|percent(?:age)?|relative)\s+)*(?:growth|increase|gain|rise)\b|负(?:向|的)?(?:费用|花费|成本|支出)?(?:百分比|相对)?(?:增长|增加|增幅|涨幅|增速)(?:率)?|マイナス(?:の)?(?:費用|コスト|料金)?(?:パーセント|割合|相対)?(?:増加|成長|伸び)(?:率)?/gi
+
+const enPositiveChangeCue =
+  "positive\\s+(?:(?:cost|spend(?:ing)?|total|overall|absolute|percent(?:age)?|relative)\\s+)*(?:change|delta|difference|movement|swing|shift|growth|rate)"
+const enNegativeChangeCue =
+  "negative\\s+(?:(?:cost|spend(?:ing)?|total|overall|absolute|percent(?:age)?|relative)\\s+)*(?:change|delta|difference|movement|swing|shift|growth|rate)"
+
 const increaseDirectionPattern = new RegExp(
-  `增[长加量幅速]|涨|上升|提高|变高|变多|多了|多花|更多|上扬|増加|増え|増額|伸び|上昇|引き上げ|上がっ|\\b(?:${enIncreaseStem}|more\\s+(?:cost|spend\\w*)|cost\\s+more|spent\\s+more|higher\\s+(?:than|growth)|fastest)\\b`,
+  `增[长加量幅速]|涨|上升|提高|变高|变多|多了|多花|更多|上扬|正(?:向|的)?(?:费用|花费|成本|支出)?(?:百分比|相对)?(?:变[化动]|增长|差额|变化率|变动率|增长率)|増加|増え|増額|伸び|上昇|引き上げ|上がっ|プラス(?:の)?(?:費用|コスト|料金)?(?:パーセント|割合|相対)?(?:変化|変動|差額|変化率|増減率|成長)|\\b(?:${enIncreaseStem}|${enPositiveChangeCue}|more\\s+(?:cost|spend\\w*)|cost\\s+more|spent\\s+more|higher\\s+(?:than|growth)|fastest)\\b`,
   "i"
 )
 const decreaseDirectionPattern = new RegExp(
-  `降[低幅落]|减少|减幅|下降|下滑|回落|缩减|削减|少了|少花|变少|节约了|跌|減少|減額|減っ|削減|低下|下落|下がっ|下がり|縮小|\\b(?:${enDecreaseStem}|cost\\s+less|spent\\s+less|less\\s+than)\\b`,
+  `降[低幅落]|减少|减幅|下降|下滑|回落|缩减|削减|少了|少花|变少|节约了|跌|负(?:向|的)?(?:费用|花费|成本|支出)?(?:百分比|相对)?(?:变[化动]|增长|增加|增幅|涨幅|增速|差额|变化率|变动率|增长率)|減少|減額|減っ|削減|低下|下落|下がっ|下がり|縮小|マイナス(?:の)?(?:費用|コスト|料金)?(?:パーセント|割合|相対)?(?:変化|変動|差額|変化率|増減率|増加|成長|伸び)(?:率)?|\\b(?:${enDecreaseStem}|${enNegativeChangeCue}|cost\\s+less|spent\\s+less|less\\s+than)\\b`,
   "i"
 )
 const undirectedChangePattern = new RegExp(
-  `变[化动]|差[额异]|波动|浮动|起伏|変化|変動|差額|差分|変わ|\\b(?:${enUndirectedStem})\\b`,
+  `变[化动]|差[额异]|波动|浮动|起伏|変化|変動|増減|差額|差分|変わ|\\b(?:${enUndirectedStem})\\b`,
   "i"
 )
 const compareOnlyPattern =
   /比上|比前|环比|同比|相比|比较|对比|相差|前期比|比較|\b(?:compar\w*|versus|vs)\b/i
-const absoluteRatePattern =
-  /变[化动]率|変化率|増減率|\b(?:percent(?:age)?|relative)\s+change\b|\brate\s+of\s+change\b/i
 const sortVerbPattern =
   /\b(?:rank\w*|sort\w*|compare|order\w*)\b|排序|排名|排行|比較|並べ替/i
+
+// Allow optional "total"/"overall"/"总"/"合計"/"総" inside level-based spend
+// ranking while staying structurally disjoint from any change/growth/rate noun.
 const currentSpendPattern = new RegExp(
-  `当前(?:费用|花[费销]|支出|成本)|本期(?:费用|花[费销]|支出|成本)|最贵|花费最多|费用最高|支出最高|成本最高|花得最多|現在の費用|今期の費用|(?:費用|コスト|料金)(?:が|の)?(?:最も|一番)高い|\\b(?:current\\s+(?:spend(?:ing)?|cost)${enNotLevelFollow}|spend\\s+level|most\\s+expensive|(?:highest|largest|biggest)[- ]+(?:spend(?:ing)?|cost)${enNotLevelFollow}|cost\\s+the\\s+most|spent\\s+the\\s+most)\\b`,
+  `当前(?:总)?(?:费用|花[费销]|支出|成本)|本期(?:总)?(?:费用|花[费销]|支出|成本)|最贵|(?:总)?(?:花费|费用|支出|成本)(?:最多|最高)|花得最多|現在の(?:合計|総)?費用|今期の(?:合計|総)?費用|(?:(?:合計|総)?費用|コスト|料金)(?:が|の)?(?:最も|一番)高い|\\b(?:current\\s+(?:(?:total|overall)\\s+)?(?:spend(?:ing)?|cost)${enNotLevelFollow}|spend\\s+level|most\\s+expensive|(?:highest|largest|biggest)[- ]+(?:(?:total|overall)[- ]+)?(?:spend(?:ing)?|cost)${enNotLevelFollow}|cost\\s+the\\s+most|spent\\s+the\\s+most)\\b`,
   "i"
 )
 
 const verificationIfPattern =
   /\b(?:check|verify|confirm|see|find\s+out|determine|investigate|validate|know|tell\s+(?:me|us))\s+(?:if|whether)\b|\bwhether\b|(?:检查|核查|核实|确认|验证|排查|核对|判断)[^。！？?]{0,24}(?:是否|有没有|是不是|有没)|(?:是否|有没有|是不是)[^。！？?]{0,24}(?:增加|增长|上涨|提高|涨|减少|降低|下降|降|变[化动])|(?:増加|減少|変化|変動|増え|減っ|上がっ|下がっ)(?:した|た)(?:かどうか|か(?:確認|検証|チェック|教えて|？|\?))|かどうか/i
 
+// Declarative observed premises ("We saw model-c usage rise by 20%",
+// "Observed 20% usage growth on model-c", "我们看到 ... 用量上涨了 20%",
+// "...の利用量が 20% 増えたのを見ました").
+const observedPremisePattern =
+  /\b(?:we|i|team|logs?|metrics?|traces?|monitoring|dashboard)\s+(?:saw|noticed|observed|recorded|measured|reported|logged)\b|\b(?:observed|noticed|saw|recorded|measured)\s+(?:a\s+)?(?:\d+(?:\.\d{1,2})?\s*%\s+)?(?:[\w./:@-]+\s+){0,4}usage\b|(?:我们|我|监控|日志|指标)?(?:看到|观察到|观测到|注意到|发现|记录到)|(?:を見ました|を見た|を観測|が観察され|に気づき|が見られ)/i
+
 // Match genuine past/observed change questions rather than bare adjectives like
 // "actual" or "observed" that also appear in hypothetical forecasts ("what would
 // the actual cost be?", "from observed spend", "实际费用会是多少").
 const pastObservedQuestionPattern =
-  /\b(?:what|how\s+much)\s+(?:was|were|did)\b|\b(?:why|how)\s+did\b|\bdid\s+(?:[\w./:@-]+\s+){0,4}(?:cost|spend|spending|usage)\s+(?:change|increase|decrease|drop|rise|grow|fall|go\s+up|go\s+down)\b|(?:为什么|为何)[^。！？?]{0,24}(?:下降|降低|减少|上涨|增长|增加|涨|降|变[化动])|(?:なぜ|どうして)[^。！？?]{0,24}(?:減少|増加|変化|変動|下がっ|上がっ|増え|減っ)|(?:変化|変動|増加|減少|増え|減っ|上がっ|下がっ)(?:した|た)(?:か[？?]|のか|のですか|ましたか)/i
+  /\b(?:what|how\s+much)\s+(?:was|were|did)\b|\b(?:why|how)\s+did\b|\bdid\s+(?:[\w./:@-]+\s+){0,4}(?:(?:total|overall)\s+)?(?:cost|spend|spending|usage)\s+(?:change|increase|decrease|drop|rise|grow|fall|go\s+up|go\s+down)\b|(?:为什么|为何)[^。！？?]{0,24}(?:下降|降低|减少|上涨|增长|增加|涨|降|变[化动])|(?:なぜ|どうして)[^。！？?]{0,24}(?:減少|増加|変化|変動|下がっ|上がっ|増え|減っ)|(?:変化|変動|増加|減少|増え|減っ|上がっ|下がっ|変わ)(?:した|た|りました|しました|ました)(?:か[？?]?|のか|のですか)/i
 
+// Observed historical change measure, allowing optional measure modifiers
+// ("total", "overall", "net", "总", "合计", "合計", "総").
 const observedChangeMeasurePattern =
-  /\b(?:actual|measured|observed|historical)\s+(?:cost\s+|spend(?:ing)?\s+)?(?:change|delta|difference|increase|decrease|drop|rise|movement)\b|(?:实际|实测|真实)(?:上)?(?:费用|花费|成本|支出)?(?:变化|变动|差额|增[长加幅]|降[低幅]|减少|变了)|実際(?:の|に)(?:費用|コスト|料金)?(?:の)?(?:変化|変動|差額|増加|減少|どう変わ)/i
+  /\b(?:actual|measured|observed|historical)\s+(?:(?:total|overall|net)\s+)?(?:(?:cost|spend(?:ing)?)\s+)?(?:change|delta|difference|increase|decrease|drop|rise|movement)\b|\b(?:actual|measured|observed|historical)\s+(?:change|delta|difference|increase|decrease|drop|rise|movement)\s+in\s+(?:(?:total|overall|net)\s+)?(?:cost|spend(?:ing)?)\b|\bwhat\s+(?:is|was)\s+(?:the\s+)?(?:(?:actual|measured|observed|historical|total|overall|net)\s+)*(?:(?:cost|spend(?:ing)?)\s+)?(?:change|delta|difference|increase|decrease|drop|rise|movement)\b|(?:实际|实测|真实)(?:上)?(?:的)?(?:总|总体|合计)?(?:费用|花费|成本|支出)?(?:的)?(?:变化|变动|差额|增[长加幅量]|降[低幅]|减少|变了)|(?:总|总体|合计)?(?:费用|花费|成本|支出)(?:的)?(?:实际|实测|真实)(?:变化|变动|差额)|実際(?:の|に)(?:合計|総)?(?:費用|コスト|料金)?(?:の)?(?:変化|変動|差額|増加|減少|どう変わ)/i
 
-// A bare declarative past-tense cost statement ("Total spend decreased 10%?")
-// is a historical premise only when the prompt is NOT an explicit hypothetical
-// scenario (which can legitimately contain a past-tense relative clause such as
-// "for the model whose spend grew fastest").
-const declarativePastCostChangePattern =
-  /\b(?:cost|spend|spending)\s+(?:dropped|decreased|fell|increased|rose|grew|changed)\b/i
+// A bare declarative past-tense cost/usage statement ("Total spend decreased
+// 10%?", "model-c usage rose by 20%", "model-c 用量上涨 20% 了",
+// "model-c の利用量が 20% 増加しました") is a historical premise only when
+// the prompt is NOT an explicit hypothetical scenario.
+const declarativePastStatementPattern =
+  /\b(?:cost|spend|spending|usage)\s+(?:dropped|decreased|fell|increased|rose|grew|changed|went\s+up|went\s+down)\b|(?:用量|利用量|使用量)[^。！？?]{0,8}(?:上涨|增加|增长|提高|上升|减少|降低|下降|降到|减到)(?:[^。！？?]{0,12})?了|(?:利用|使用)量(?:が|は)[^。！？?]{0,16}(?:増えた|増えました|増加した|増加しました|減った|減りました|減少した|減少しました|上がった|上がりました|下がった|下がりました)(?!ら)/i
 
 const futureConditionalModalPattern =
   /\b(?:would|will|could)\b|会(?:花|付|变成|达到|省|是多少)|すると|したら|すれば|になりますか/i
@@ -145,7 +536,7 @@ const explicitSavingsAskPattern =
   /\b(?:could|would|can)\s+(?:we\s+)?save\b|\b(?:could|would)\s+save\b|能省|可[以能]?节省|节约多少|節約でき/i
 
 const explicitHypotheticalCuePattern =
-  /\b(?:what\s+if|suppose|assuming|assume|hypothetical)\b|\b(?:would|will|could|can)\s+(?:we\s+)?(?:save|pay|cost|spend)\b|\b(?:could|would)\s+save\b|\bwith\s+\d+(?:\.\d{1,2})?\s*%\s+(?:more|less)\s+usage\b|^\s*(?:cut|reduce|decrease|lower|increase|raise|scale)\b|如果|假[设如]|要是|倘若|能省|可[以能]?节省|预计|估算|会(?:花|付|变成|达到|省|是多少)|(?:把|将)[^。！？?]{0,24}(?:用量|利用量|使用量)[^。！？?]{0,12}(?:减少|降低|削减|缩减|降[到至为]|减[到至为]|增加|提高|上涨|涨)|もし|仮に|すると|したら|すれば|場合|節約でき|見込み|推定/i
+  /\b(?:what\s+if|suppose|assuming|assume|hypothetical)\b|\b(?:would|will|could|can)\s+(?:we\s+)?(?:save|pay|cost|spend|be\s+charged|be\s+billed)\b|\b(?:could|would)\s+save\b|\bwith\s+\d+(?:\.\d{1,2})?\s*%\s+(?:more|less)\s+usage\b|^\s*(?:cut|reduce|decrease|lower|increase|raise|scale)\b|如果|假[设如]|要是|倘若|能省|可[以能]?节省|预计|估算|会(?:花|付|变成|达到|省|是多少)|(?:把|将)[^。！？?]{0,24}(?:用量|利用量|使用量)[^。！？?]{0,12}(?:减少|降低|削减|缩减|降[到至为]|减[到至为]|增加|提高|上涨|涨)|もし|仮に|すると|したら|すれば|場合|節約でき|見込み|推定/i
 
 const hypotheticalFramePattern =
   /\b(?:what\s+if|suppose|assuming|assume|hypothetical|(?:could|would|can)\s+(?:we\s+)?save|(?:could|would)\s+save)\b|\bif\s+(?:we|you|it|usage|our\s+usage|its\s+usage|the\s+usage|prices?|pricing)\b|^\s*(?:cut|reduce|decrease|lower|increase|raise|scale)\b|如果|假[设如]|要是|倘若|能省|可[以能]?节省|(?:用量|利用量|使用量)[^。！？?]{0,12}(?:减少|降低|下降|削减|缩减|降[到至为]?|减[到至为]?|上涨|增加|增长|提高|涨|增|削減|減ら|減少|増加|増や|増え|引き上げ)[^。！？?]{0,12}\d|(?:利用|使用)量(?:を|が)?\s*(?:(?:ベースライン|現在|元|今)の\s*)?\d+(?:\.\d+)?\s*%\s*(?:に(?:する|した|すれ)?|まで|削減|減ら|減少|増加|増や)|もし|仮に|すると|したら|すれば|場合|節約でき/i
@@ -172,11 +563,18 @@ export function bpsToDecimal(bps: number): string {
 type ScenarioMatch = {
   plan: ScenarioPlan
   residual: string
+  allModelsInClause: boolean
+  hasTotalModifierInClause: boolean
 }
 
 function maskRange(text: string, start: number, length: number, keep = " ") {
   return text.slice(0, start) + keep + text.slice(start + length)
 }
+
+// Strip letter-leading (gpt-4o, gpt-4.1, o3, QWEN2.5-MAX) and digit-leading
+// (3.5-turbo, 4o-mini) model tokens without removing bare numbers or durations.
+const scenarioModelTokenPattern =
+  /[a-z][a-z0-9_/@:.+-]*\d[a-z0-9_/@:.+-]*|\b\d+(?:\.\d+)?[-/_:][a-z][a-z0-9_/@:.+-]*|\b\d+(?:\.\d+)?(?!(?:ms|s|m|h|hr|hrs|d|w|k|mb|gb|kb|tb)\b)[a-z][a-z0-9_/@:.+-]*/gi
 
 // Parse explicit usage-scaling scenarios once for both routing and answering:
 // - reduceBy: 0-100% reduction *by* P% of baseline
@@ -189,11 +587,10 @@ function matchUsageScenario(
   options: { allowBareFollowUp?: boolean; allowModelTokens?: boolean }
 ): ScenarioMatch | null {
   if (/(?:^|[^a-z0-9_/@:.])[-−]\s*\d/i.test(normalized)) return null
-  // When invoked at the routing boundary before resolveModel() has masked model
-  // IDs, strip alphanumeric model tokens (e.g. gpt-4o, o3, classic-1) before
-  // checking that only a single percentage number is present.
+  // When invoked before resolveModel() has masked model IDs, strip
+  // alphanumeric model tokens before checking that only one percentage is present.
   const numberCheck = options.allowModelTokens
-    ? normalized.replace(/[a-z][a-z0-9_/@:.+-]*\d[a-z0-9_/@:.+-]*/gi, " ")
+    ? normalized.replace(scenarioModelTokenPattern, " ")
     : normalized
   const rateMatch = numberCheck.match(/^[^\d%]*(\d+(?:\.\d{1,2})?)\s*%[^\d%]*$/)
   if (!rateMatch) return null
@@ -217,13 +614,16 @@ function matchUsageScenario(
 
   const percentText = rateText + "%"
   const asksSavings = /\b(?:save|savings)\b|省多少|节省|节约|節約/i.test(phrase)
-  const enSubj = "([^,.;:?!%]{0,80}?)"
+  // Allow version dots inside model IDs (e.g. gpt-4.1) while stopping at
+  // clause punctuation.
+  const enSubj = "((?:[^,.;:?!%]|\\.(?=\\w)){0,80}?)"
+  const enUsageQual = "((?:(?:total|overall|current|our|its|the)\\s+){0,2})"
 
   type PatternRule = {
     re: RegExp
-    keepGroup?: number
+    keepGroups?: number[]
     /** Only check compound verb conflicts (e.g. "reduce and increase usage") on pre-usage slots. */
-    checkPreUsageConflict?: boolean
+    checkPreUsageConflictGroup?: number
   }
 
   const tryPatterns = (
@@ -231,19 +631,24 @@ function matchUsageScenario(
     kind: ScenarioKind,
     maxBps: number
   ): ScenarioMatch | null => {
-    for (const { re, keepGroup, checkPreUsageConflict } of patterns) {
+    for (const { re, keepGroups, checkPreUsageConflictGroup } of patterns) {
       const m = re.exec(phrase)
       if (!m) continue
-      const kept = keepGroup !== undefined ? (m[keepGroup] ?? "") : ""
-      if (
-        checkPreUsageConflict &&
-        !modelWords.test(kept) &&
-        enPreUsageVerbConflict.test(kept)
-      ) {
-        return null
+      if (checkPreUsageConflictGroup !== undefined) {
+        const pre = m[checkPreUsageConflictGroup] ?? ""
+        if (
+          !standaloneModelWords.test(pre) &&
+          enPreUsageVerbConflict.test(pre)
+        ) {
+          return null
+        }
       }
       if (kind === "increaseBy" && asksSavings) return null
       if (bps > maxBps) return null
+      const kept = (keepGroups ?? [])
+        .map((idx) => m[idx]?.trim() ?? "")
+        .filter(Boolean)
+        .join(" ")
       const residual = maskRange(
         phrase,
         m.index,
@@ -253,44 +658,53 @@ function matchUsageScenario(
       return {
         plan: { kind, bps, percentText },
         residual,
+        allModelsInClause: allModelsUsageClausePattern.test(m[0]),
+        hasTotalModifierInClause: totalModifierPattern.test(m[0]),
       }
     }
     return null
   }
+
+  const zhUsageQual = "(?:(?:(?:全部|所有)模型的?)?(?:整体|总体|总))?"
+  const jaUsageQual = "(?:(?:(?:全|すべての)モデルの?)?(?:全体の?|総|合計))?"
 
   // 1. reduceTo (must precede reduceBy so "reduce usage to 120%" fails closed
   //    rather than falling through)
   const reduceToPatterns: PatternRule[] = [
     {
       re: new RegExp(
-        `\\b(?:cut|reduce|decrease|lower|scale(?:\\s+down)?|bring(?:\\s+down)?|drop)\\s+usage\\s+(?:of|for|on)\\s+${enSubj}\\s+(?:down\\s+)?to\\s+%(?:\\s+of\\s+(?:its\\s+|our\\s+|the\\s+)?(?:baseline|current(?:\\s+usage)?))?`,
+        `\\b(?:cut|reduce|decrease|lower|scale(?:\\s+down)?|bring(?:\\s+down)?|drop)\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:down\\s+)?to\\s+%(?:\\s+of\\s+(?:its\\s+|our\\s+|the\\s+)?(?:baseline|current(?:\\s+usage)?))?`,
         "i"
       ),
-      keepGroup: 1,
+      keepGroups: [1, 2],
     },
     {
       re: new RegExp(
         `\\b(?:cut|reduce|decrease|lower|scale(?:\\s+down)?|bring(?:\\s+down)?|drop)\\s+(?:${enSubj}\\s+)?usage\\s+(?:down\\s+)?to\\s+%(?:\\s+of\\s+(?:its\\s+|our\\s+|the\\s+)?(?:baseline|current(?:\\s+usage)?))?`,
         "i"
       ),
-      keepGroup: 1,
-      checkPreUsageConflict: true,
+      keepGroups: [1],
+      checkPreUsageConflictGroup: 1,
     },
     {
       re: new RegExp(
-        `\\busage\\s+(?:of|for|on)\\s+${enSubj}\\s+(?:drops?|decreases?|falls?|is\\s+reduced|is\\s+cut|is\\s+lowered|goes\\s+down)\\s+(?:down\\s+)?to\\s+%(?:\\s+of\\s+(?:its\\s+|our\\s+|the\\s+)?(?:baseline|current(?:\\s+usage)?))?`,
+        `${enUsageQual}\\busage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:drops?|decreases?|falls?|is\\s+reduced|is\\s+cut|is\\s+lowered|goes\\s+down)\\s+(?:down\\s+)?to\\s+%(?:\\s+of\\s+(?:its\\s+|our\\s+|the\\s+)?(?:baseline|current(?:\\s+usage)?))?`,
         "i"
       ),
-      keepGroup: 1,
+      keepGroups: [1, 2],
     },
     {
       re: /\busage\s+(?:drops?|decreases?|falls?|is\s+reduced|is\s+cut|is\s+lowered|goes\s+down)\s+(?:down\s+)?to\s+%(?:\s+of\s+(?:its\s+|our\s+|the\s+)?(?:baseline|current(?:\s+usage)?))?/i,
     },
     {
-      re: /(?:用量|利用量|使用量)\s*(?:减少|降低|下降|削减|缩减|调降|降|减)(?:到|至|为)(?:(?:原(?:来|有|本)?|当前|目前)?(?:基线)?的?)?\s*%(?:\s*的?基线)?/,
+      re: new RegExp(
+        `${zhUsageQual}(?:用量|利用量|使用量)\\s*(?:减少|降低|下降|削减|缩减|调降|降|减)(?:到|至|为)(?:(?:原(?:来|有|本)?|当前|目前)?(?:基线)?的?)?\\s*%(?:\\s*的?基线)?`
+      ),
     },
     {
-      re: /(?:利用|使用)量(?:を|が)?\s*(?:(?:ベースライン|現在|元|今)の\s*)?%\s*(?:に|まで)\s*(?:削減|減ら|減少|下げ|下が|落と|抑え)|(?:利用|使用)量を\s*(?:(?:ベースライン|現在|元|今)の\s*)?%\s*に(?:する|した|すれ)/,
+      re: new RegExp(
+        `${jaUsageQual}(?:利用|使用)量(?:を|が)?\\s*(?:(?:ベースライン|現在|元|今)の\\s*)?%\\s*(?:に|まで)\\s*(?:削減|減ら|減少|下げ|下が|落と|抑え)|${jaUsageQual}(?:利用|使用)量を\\s*(?:(?:ベースライン|現在|元|今)の\\s*)?%\\s*に(?:する|した|すれ)`
+      ),
     },
   ]
   if (options.allowBareFollowUp) {
@@ -309,54 +723,60 @@ function matchUsageScenario(
     { re: /\bwith\s+%\s+more\s+usage[?.!？]?\s*$/i },
     {
       re: new RegExp(
-        `\\b(?:increase|raise|grow|scale\\s+up|boost)\\s+usage\\s+(?:of|for|on)\\s+${enSubj}\\s+(?:by\\s+)?%`,
+        `\\b(?:increase|raise|grow|scale\\s+up|boost)\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:by\\s+)?%`,
         "i"
       ),
-      keepGroup: 1,
+      keepGroups: [1, 2],
     },
     {
       re: new RegExp(
-        `\\bscale\\s+usage\\s+(?:of|for|on)\\s+${enSubj}\\s+up\\s+(?:by\\s+)?%`,
+        `\\bscale\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+up\\s+(?:by\\s+)?%`,
         "i"
       ),
-      keepGroup: 1,
+      keepGroups: [1, 2],
     },
     {
       re: new RegExp(
         `\\bscale\\s+(?:${enSubj}\\s+)?usage\\s+up\\s+(?:by\\s+)?%`,
         "i"
       ),
-      keepGroup: 1,
-      checkPreUsageConflict: true,
+      keepGroups: [1],
+      checkPreUsageConflictGroup: 1,
     },
     {
       re: new RegExp(
         `\\b(?:increase|raise|grow|scale\\s+up|add|boost)\\s+(?:${enSubj}\\s+)?usage\\s+(?:by\\s+)?%`,
         "i"
       ),
-      keepGroup: 1,
-      checkPreUsageConflict: true,
+      keepGroups: [1],
+      checkPreUsageConflictGroup: 1,
     },
     {
       re: new RegExp(
-        `\\busage\\s+(?:of|for|on)\\s+${enSubj}\\s+(?:increases?|rises?|grows?|goes\\s+up|is\\s+increased|is\\s+raised|scales?\\s+up)\\s+(?:by\\s+)?%`,
+        `${enUsageQual}\\busage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:increases?|rises?|grows?|goes\\s+up|is\\s+increased|is\\s+raised|scales?\\s+up)\\s+(?:by\\s+)?%`,
         "i"
       ),
-      keepGroup: 1,
+      keepGroups: [1, 2],
     },
     {
       re: /\busage\s+(?:increases?|rises?|grows?|goes\s+up|is\s+increased|is\s+raised|scales?\s+up)\s+(?:by\s+)?%/i,
     },
     { re: /\buse\s+%\s+more\b/i },
     {
-      re: /(?:用量|利用量|使用量)\s*(?:上涨|增加|增长|提高|上升|多用|上调|提升|涨|增)了?\s*%/,
+      re: new RegExp(
+        `${zhUsageQual}(?:用量|利用量|使用量)\\s*(?:上涨|增加|增长|提高|上升|多用|上调|提升|涨|增)了?\\s*%`
+      ),
     },
     {
-      re: /(?:增加|提高|多用|上调)\s*([^，。！？?,.;:%]{0,30}?)\s*%\s*的?(?:用量|利用量|使用量)/,
-      keepGroup: 1,
+      re: new RegExp(
+        `(?:增加|提高|多用|上调)\\s*((?:[^，。！？?,.;:%]|\\.(?=\\w)){0,30}?)\\s*%\\s*的?${zhUsageQual}(?:用量|利用量|使用量)`
+      ),
+      keepGroups: [1],
     },
     {
-      re: /(?:利用|使用)量(?:を|が)?\s*%\s*(?:増加|増や|増え|引き上げ|上昇|上が|上乗せ)/,
+      re: new RegExp(
+        `${jaUsageQual}(?:利用|使用)量(?:を|が)?\\s*%\\s*(?:増加|増や|増え|引き上げ|上昇|上が|上乗せ)`
+      ),
     },
   ]
   if (options.allowBareFollowUp) {
@@ -376,54 +796,60 @@ function matchUsageScenario(
     { re: /\bwith\s+%\s+less\s+usage[?.!？]?\s*$/i },
     {
       re: new RegExp(
-        `\\b(?:cut|reduce|decrease|lower|scale\\s+down)\\s+usage\\s+(?:of|for|on)\\s+${enSubj}\\s+(?:by\\s+)?%`,
+        `\\b(?:cut|reduce|decrease|lower|scale\\s+down)\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:by\\s+)?%`,
         "i"
       ),
-      keepGroup: 1,
+      keepGroups: [1, 2],
     },
     {
       re: new RegExp(
-        `\\b(?:scale|bring)\\s+usage\\s+(?:of|for|on)\\s+${enSubj}\\s+down\\s+(?:by\\s+)?%`,
+        `\\b(?:scale|bring)\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+down\\s+(?:by\\s+)?%`,
         "i"
       ),
-      keepGroup: 1,
+      keepGroups: [1, 2],
     },
     {
       re: new RegExp(
         `\\b(?:scale|bring)\\s+(?:${enSubj}\\s+)?usage\\s+down\\s+(?:by\\s+)?%`,
         "i"
       ),
-      keepGroup: 1,
-      checkPreUsageConflict: true,
+      keepGroups: [1],
+      checkPreUsageConflictGroup: 1,
     },
     {
       re: new RegExp(
         `\\b(?:cut|reduce|decrease|lower|scale\\s+down)\\s+(?:${enSubj}\\s+)?usage\\s+(?:by\\s+)?%`,
         "i"
       ),
-      keepGroup: 1,
-      checkPreUsageConflict: true,
+      keepGroups: [1],
+      checkPreUsageConflictGroup: 1,
     },
     {
       re: new RegExp(
-        `\\busage\\s+(?:of|for|on)\\s+${enSubj}\\s+(?:drops?|decreases?|falls?|goes\\s+down|is\\s+reduced|is\\s+cut|is\\s+lowered)\\s+(?:by\\s+)?%`,
+        `${enUsageQual}\\busage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:drops?|decreases?|falls?|goes\\s+down|is\\s+reduced|is\\s+cut|is\\s+lowered)\\s+(?:by\\s+)?%`,
         "i"
       ),
-      keepGroup: 1,
+      keepGroups: [1, 2],
     },
     {
       re: /\busage\s+(?:drops?|decreases?|falls?|goes\s+down|is\s+reduced|is\s+cut|is\s+lowered)\s+(?:by\s+)?%/i,
     },
     { re: /\buse\s+%\s+less\b/i },
     {
-      re: /(?:用量|利用量|使用量)\s*(?:减少|降低|下降|削减|缩减|调降|减|降)了?\s*%/,
+      re: new RegExp(
+        `${zhUsageQual}(?:用量|利用量|使用量)\\s*(?:减少|降低|下降|削减|缩减|调降|减|降)了?\\s*%`
+      ),
     },
     {
-      re: /(?:减少|降低|削减|缩减)\s*([^，。！？?,.;:%]{0,30}?)\s*%\s*的?(?:用量|利用量|使用量)/,
-      keepGroup: 1,
+      re: new RegExp(
+        `(?:减少|降低|削减|缩减)\\s*((?:[^，。！？?,.;:%]|\\.(?=\\w)){0,30}?)\\s*%\\s*的?${zhUsageQual}(?:用量|利用量|使用量)`
+      ),
+      keepGroups: [1],
     },
     {
-      re: /(?:利用|使用)量(?:を|が)?\s*%\s*(?:削減|減ら|減っ|減少|下げ|下が|落と|抑え)/,
+      re: new RegExp(
+        `${jaUsageQual}(?:利用|使用)量(?:を|が)?\\s*%\\s*(?:削減|減ら|減っ|減少|下げ|下が|落と|抑え)`
+      ),
     },
   ]
   if (options.allowBareFollowUp) {
@@ -440,11 +866,34 @@ function matchUsageScenario(
   return null
 }
 
+// Separate a pure observed-usage premise clause (e.g. "We saw model-c usage
+// rise by 20%.") from the cost-measure question clause ("What is the actual
+// total cost change?") so premise verbs/percentages never pollute the
+// requested measure's direction or basis.
+function extractObservedMeasureText(normalized: string): string {
+  const clauses = normalized
+    .split(/(?:[.?!。！？;；，]+|,(?=\s))/)
+    .map((c) => c.trim())
+    .filter(Boolean)
+  if (clauses.length < 2) return normalized
+  const costClauses = clauses.filter(
+    (c) => costTopicWord.test(c) && !usageWord.test(c)
+  )
+  const hasPureUsagePremise = clauses.some(
+    (c) => usageWord.test(c) && !costTopicWord.test(c)
+  )
+  if (hasPureUsagePremise && costClauses.length > 0) {
+    return costClauses.join(" ")
+  }
+  return normalized
+}
+
 function classifyRanking(
   text: string,
   isModeSwitch: boolean
 ): {
   direction: ChangeDirection
+  basis: CostBasis
   hasRelative: boolean
   hasFastestGrowth: boolean
   hasCurrentSpend: boolean
@@ -452,26 +901,37 @@ function classifyRanking(
   ranking: RankRequest | null
   ambiguousRanking: boolean
 } {
+  // Strip numeric percentage literals (e.g. "20%", "10%") so a premise value
+  // is never misread as a relative/percentage ranking basis.
+  const withoutNumericPercent = text.replace(/\d+(?:\.\d{1,2})?\s*%/g, " ")
   const hasFastestGrowth = fastestGrowthPattern.test(text)
-  const hasRelative = relativeRank.test(text) || hasFastestGrowth
+  const hasRelative =
+    relativeRank.test(withoutNumericPercent) || hasFastestGrowth
   const hasAbsoluteModifier = absoluteModifierPattern.test(text)
-  const hasIncrease = increaseDirectionPattern.test(text)
+
+  // Keep direction strictly orthogonal from scale/basis ("absolute" / "绝对" /
+  // "絶対" specifies monetary/absolute basis and NEVER overrides explicit
+  // increase or decrease direction).
   const hasDecrease = decreaseDirectionPattern.test(text)
+  const hasIncrease = increaseDirectionPattern.test(
+    text.replace(negativeGrowthCompoundPattern, " ")
+  )
   const hasUndirectedChange = undirectedChangePattern.test(text)
   const hasCompareOnly = compareOnlyPattern.test(text)
   const hasCurrentSpend = currentSpendPattern.test(text)
-  const asksAbsoluteRate = absoluteRatePattern.test(text)
 
   let direction: ChangeDirection = "none"
-  if (hasAbsoluteModifier) {
-    direction = "undirected"
-  } else if (hasIncrease && !hasDecrease) {
+  if (hasIncrease && !hasDecrease) {
     direction = "increase"
   } else if (hasDecrease && !hasIncrease) {
     direction = "decrease"
   } else if (hasIncrease && hasDecrease) {
     direction = "undirected"
-  } else if (hasUndirectedChange || hasCompareOnly) {
+  } else if (
+    hasUndirectedChange ||
+    hasCompareOnly ||
+    (hasAbsoluteModifier && !hasCurrentSpend)
+  ) {
     direction = "undirected"
   }
 
@@ -483,11 +943,16 @@ function classifyRanking(
     hasRelative ||
     hasAbsoluteModifier
 
+  const basis: CostBasis = hasRelative
+    ? "percentage"
+    : asksChange || hasCurrentSpend
+      ? "monetary"
+      : "none"
+
   const conflictingDirections =
     hasIncrease &&
     hasDecrease &&
-    /\bor\b|还是|或者|或|または|もしくは/i.test(text) &&
-    !asksAbsoluteRate
+    /\bor\b|还是|或者|或|または|もしくは/i.test(text)
   const ambiguousRanking =
     conflictingDirections ||
     (hasCurrentSpend &&
@@ -496,6 +961,7 @@ function classifyRanking(
   if (ambiguousRanking) {
     return {
       direction,
+      basis,
       hasRelative,
       hasFastestGrowth,
       hasCurrentSpend,
@@ -506,10 +972,10 @@ function classifyRanking(
   }
 
   let ranking: RankRequest | null = null
-  if (hasRelative) {
-    if (direction === "decrease" && !asksAbsoluteRate) {
+  if (basis === "percentage") {
+    if (direction === "decrease") {
       ranking = { mode: "growth", growthDirection: "decrease" }
-    } else if (asksAbsoluteRate || direction === "undirected") {
+    } else if (direction === "undirected") {
       ranking = { mode: "growth", growthDirection: "absolute" }
     } else if (
       isModeSwitch ||
@@ -521,27 +987,202 @@ function classifyRanking(
     } else {
       ranking = { mode: "growth", growthDirection: "increase" }
     }
-  } else if (
-    hasAbsoluteModifier ||
-    (direction === "undirected" && (hasUndirectedChange || isModeSwitch))
-  ) {
-    ranking = { mode: "movement" }
   } else if (direction === "decrease") {
     ranking = { mode: "decrease" }
   } else if (direction === "increase") {
     ranking = { mode: "increase" }
+  } else if (
+    direction === "undirected" &&
+    (hasUndirectedChange || hasAbsoluteModifier || isModeSwitch)
+  ) {
+    ranking = { mode: "movement" }
   } else if (hasCurrentSpend) {
     ranking = { mode: "current" }
   }
 
   return {
     direction,
+    basis,
     hasRelative,
     hasFastestGrowth,
     hasCurrentSpend,
     asksChange,
     ranking,
     ambiguousRanking: false,
+  }
+}
+
+function resolveScope(options: {
+  rankedTarget: boolean
+  refersPrevious: boolean
+  explicitAllModels: boolean
+  hasTotalModifier: boolean
+  usageClause: ParsedUsageClause
+  hasNamedModel: boolean
+}): CostScope {
+  const {
+    rankedTarget,
+    refersPrevious,
+    explicitAllModels,
+    hasTotalModifier,
+    usageClause,
+    hasNamedModel,
+  } = options
+
+  if (hasNamedModel) {
+    if (
+      (usageClause.kind === "hypothetical" && usageClause.allModelsInClause) ||
+      (explicitAllModels && !rankedTarget)
+    ) {
+      return "ambiguous"
+    }
+    return "named_model"
+  }
+  if (
+    usageClause.kind === "hypothetical" &&
+    usageClause.allModelsInClause &&
+    (rankedTarget || refersPrevious)
+  ) {
+    return "ambiguous"
+  }
+  if (explicitAllModels && refersPrevious && !rankedTarget) {
+    return "ambiguous"
+  }
+  if (rankedTarget) return "ranked_model"
+  if (refersPrevious) return "previous_model"
+  if (explicitAllModels || hasTotalModifier) return "all_models"
+  return "implicit"
+}
+
+function maskModelInText(text: string, model: string): string {
+  const candidates = [model]
+  const slash = model.lastIndexOf("/")
+  if (slash >= 0 && slash < model.length - 1) {
+    candidates.push(model.slice(slash + 1))
+  }
+  const idChar = /[a-z0-9_/@:+-]/i
+  let out = text
+  for (const candidate of candidates) {
+    const lowerCandidate = candidate.toLowerCase()
+    let lowerOut = out.toLowerCase()
+    let idx = lowerOut.indexOf(lowerCandidate)
+    while (idx >= 0) {
+      const end = idx + candidate.length
+      if (
+        !idChar.test(out[idx - 1] ?? "") &&
+        !idChar.test(out[end] ?? "") &&
+        !(out[end] === "." && idChar.test(out[end + 1] ?? ""))
+      ) {
+        out = out.slice(0, idx) + " ".repeat(candidate.length) + out.slice(end)
+        lowerOut = out.toLowerCase()
+      }
+      idx = lowerOut.indexOf(lowerCandidate, end)
+    }
+  }
+  return out
+}
+
+function analyzeTargetFields(options: {
+  targetText: string
+  billingRoute: SpendIntent
+  usageMode: UsageMode
+  usageClause: ParsedUsageClause
+  hasTotalModifierFromClause: boolean
+  explicitAllModelsFromClause: boolean
+  hasNamedModel: boolean
+}) {
+  const {
+    targetText,
+    billingRoute,
+    usageMode,
+    usageClause,
+    hasTotalModifierFromClause,
+    explicitAllModelsFromClause,
+    hasNamedModel,
+  } = options
+
+  const isModeSwitch = rankCuePattern.test(targetText)
+  const ranked = classifyRanking(targetText, isModeSwitch)
+  const modeSwitch = isModeSwitch ? ranked.ranking : null
+  const rankedTarget =
+    byStandaloneModel(targetText) ||
+    (standaloneModelWords.test(targetText) && ranked.hasFastestGrowth) ||
+    modeSwitch !== null
+
+  const coverage = coveragePattern.test(targetText)
+  const gaps = gapsPattern.test(targetText)
+  const asksWhy = whyPattern.test(targetText)
+  const ranking = rankedTarget || asksWhy ? ranked.ranking : null
+  const priorPeriod = priorPattern.test(targetText)
+  const currentPeriod = currentPattern.test(targetText)
+  const refersPrevious = refersPattern.test(targetText)
+  const explicitAllModels =
+    explicitAllModelsFromClause || explicitAllModelsPattern.test(targetText)
+  const hasTotalModifier =
+    hasTotalModifierFromClause || totalModifierPattern.test(targetText)
+
+  const scope = resolveScope({
+    rankedTarget,
+    refersPrevious,
+    explicitAllModels,
+    hasTotalModifier,
+    usageClause,
+    hasNamedModel,
+  })
+
+  let measure: CostMeasure = "none"
+  if (usageMode === "hypothetical") {
+    measure = "usage_scenario"
+  } else if (gaps) {
+    measure = "gaps"
+  } else if (coverage) {
+    measure = "coverage"
+  } else if (
+    ranked.asksChange ||
+    (asksWhy && billingRoute === "cost") ||
+    (ranked.ranking !== null && ranked.ranking.mode !== "current")
+  ) {
+    measure = "spend_change"
+  } else if (
+    ranked.ranking?.mode === "current" ||
+    ranked.hasCurrentSpend ||
+    (rankedTarget && billingRoute === "cost")
+  ) {
+    measure = "current_spend"
+  } else if (billingRoute === "cost") {
+    measure = "total_spend"
+  }
+
+  const basis: CostBasis =
+    ranked.basis !== "none"
+      ? ranked.basis
+      : billingRoute === "cost" || usageMode === "hypothetical"
+        ? "monetary"
+        : "none"
+
+  return {
+    scope,
+    measure,
+    direction: ranked.direction,
+    basis,
+    ranking,
+    modeSwitch,
+    ambiguousRanking: ranked.ambiguousRanking,
+    coverage,
+    gaps,
+    asksWhy,
+    priorPeriod,
+    currentPeriod,
+    refersPrevious,
+    overallScope: scope === "all_models",
+    explicitAllModels,
+    hasTotalModifier,
+    asksChange: ranked.asksChange,
+    hasRelative: ranked.hasRelative,
+    hasFastestGrowth: ranked.hasFastestGrowth,
+    hasCurrentSpend: ranked.hasCurrentSpend,
+    rankedTarget,
+    targetText,
   }
 }
 
@@ -554,30 +1195,47 @@ export function parseCostIntent(
 ): ParsedCostIntent {
   const normalized = question.replaceAll("％", "%")
   const mentionsUsage = usageWord.test(normalized)
-  const asksBillingPay = enBillingPayPattern.test(normalized)
+  const enSanitized = normalized.replace(enNonBillingIdioms, " ")
+  const asksBillingPayEarly = enBillingPayPattern.test(enSanitized)
 
-  // Distinguish observed/historical premise checks ("check if X increased by
-  // 20%. What was the actual cost change?") from hypothetical/future scenarios
-  // (including forecasts mentioning "actual cost be" or "from observed spend").
+  // Distinguish observed/historical premises ("We saw model-c usage rise by
+  // 20%. What is the actual total cost change?", "check if X increased by 20%")
+  // from hypothetical/future scenarios (including "What if... what is the total
+  // cost change?", "If we increase..., what is the cost change?", or forecasts
+  // mentioning "actual cost be" / "largest actual cost change").
   const withoutVerificationIf = normalized.replace(enVerificationIfMask, " ")
   const hasVerificationIf = verificationIfPattern.test(normalized)
+  const hasObservedPremise = observedPremisePattern.test(normalized)
   const hasFutureConditionalModal =
     futureConditionalModalPattern.test(normalized)
-  const asksObservedChange =
-    pastObservedQuestionPattern.test(normalized) ||
-    (observedChangeMeasurePattern.test(normalized) &&
-      !hasFutureConditionalModal)
-  const hasDeclarativePastCostChange =
-    declarativePastCostChangePattern.test(normalized)
-  const hasExplicitHypothetical =
-    explicitHypotheticalCuePattern.test(withoutVerificationIf) ||
-    /\bif\b/i.test(withoutVerificationIf)
-  const isHistoricalPremise =
-    asksObservedChange ||
-    ((hasVerificationIf || hasDeclarativePastCostChange) &&
-      !hasExplicitHypothetical)
+  const hasPastObservedQuestion = pastObservedQuestionPattern.test(normalized)
+  const hasObservedChangeMeasure =
+    observedChangeMeasurePattern.test(normalized) && !hasFutureConditionalModal
+  const hasDeclarativePastStatement =
+    declarativePastStatementPattern.test(normalized)
+  const hasStrongHypothetical = explicitHypotheticalCuePattern.test(
+    withoutVerificationIf
+  )
+  const hasBareIf = /\bif\b/i.test(withoutVerificationIf)
 
-  const scenarioMatch = isHistoricalPremise
+  const hasPremiseSignal =
+    mentionsUsage ||
+    normalized.includes("%") ||
+    hasVerificationIf ||
+    hasObservedPremise ||
+    hasDeclarativePastStatement
+
+  const isObservedPremise =
+    hasPremiseSignal &&
+    !hasStrongHypothetical &&
+    (hasPastObservedQuestion ||
+      hasVerificationIf ||
+      ((hasObservedPremise ||
+        hasObservedChangeMeasure ||
+        hasDeclarativePastStatement) &&
+        !hasBareIf))
+
+  const scenarioMatch = isObservedPremise
     ? null
     : matchUsageScenario(normalized, {
         allowBareFollowUp: options.allowBareScenarioFollowUp,
@@ -585,32 +1243,38 @@ export function parseCostIntent(
       })
 
   const hasHypotheticalFrame =
-    !isHistoricalPremise &&
+    !isObservedPremise &&
     (scenarioMatch !== null ||
       hypotheticalFramePattern.test(withoutVerificationIf))
 
+  let usageMode: UsageMode
   let usageClause: ParsedUsageClause
-  if (isHistoricalPremise) {
+  if (isObservedPremise) {
+    usageMode = "observed_premise"
     usageClause = {
       kind: "historical_premise",
       plan: null,
       hasHypotheticalFrame: false,
       routesToCost: false,
       hasUsagePremise: mentionsUsage,
+      allModelsInClause: false,
     }
   } else if (scenarioMatch) {
+    usageMode = "hypothetical"
     usageClause = {
       kind: "hypothetical",
       plan: scenarioMatch.plan,
       hasHypotheticalFrame: true,
       routesToCost: true,
       hasUsagePremise: false,
+      allModelsInClause: scenarioMatch.allModelsInClause,
     }
   } else if (hasHypotheticalFrame) {
+    usageMode = "hypothetical"
     const routesToCost =
       (mentionsUsage &&
         (explicitSavingsAskPattern.test(normalized) ||
-          asksBillingPay ||
+          asksBillingPayEarly ||
           normalized.includes("%") ||
           /\b(?:double|triple|half|halve)\b|翻倍|减半/i.test(normalized))) ||
       /\bhow\s+much\s+(?:could|would|can)\s+we\s+save\b.*\busage\b/i.test(
@@ -622,46 +1286,113 @@ export function parseCostIntent(
       hasHypotheticalFrame: true,
       routesToCost,
       hasUsagePremise: false,
+      allModelsInClause: false,
     }
   } else {
+    usageMode = "none"
     usageClause = {
       kind: "none",
       plan: null,
       hasHypotheticalFrame: false,
       routesToCost: false,
       hasUsagePremise: false,
+      allModelsInClause: false,
     }
   }
 
-  const targetText = scenarioMatch ? scenarioMatch.residual : normalized
-  const isModeSwitch = rankCuePattern.test(targetText)
-  const ranked = classifyRanking(targetText, isModeSwitch)
-  const modeSwitch = isModeSwitch ? ranked.ranking : null
-  const rankedTarget =
-    byModel(targetText) ||
-    (modelWords.test(targetText) && ranked.hasFastestGrowth) ||
-    modeSwitch !== null
+  const { billingRoute, asksBillingPay, asksBillingCharge } =
+    classifyBillingRoute(question, usageClause)
+  const routesToCost = billingRoute === "cost" || billingRoute === "payment"
+
+  const targetText = scenarioMatch
+    ? scenarioMatch.residual
+    : usageMode === "observed_premise"
+      ? extractObservedMeasureText(normalized)
+      : normalized
+
+  const preliminaryRankedTarget =
+    byStandaloneModel(targetText) ||
+    (standaloneModelWords.test(targetText) &&
+      fastestGrowthPattern.test(targetText)) ||
+    rankCuePattern.test(targetText)
+
+  const hasNamedModelHint =
+    (billingRoute === "cost" || usageMode !== "none") &&
+    !preliminaryRankedTarget &&
+    hasSyntacticModelToken(normalized)
+
+  const targetFields = analyzeTargetFields({
+    targetText,
+    billingRoute,
+    usageMode,
+    usageClause,
+    hasTotalModifierFromClause:
+      scenarioMatch?.hasTotalModifierInClause ?? false,
+    explicitAllModelsFromClause: scenarioMatch?.allModelsInClause ?? false,
+    hasNamedModel: hasNamedModelHint,
+  })
 
   return {
-    coverage: coveragePattern.test(targetText),
-    gaps: gapsPattern.test(targetText),
-    asksWhy: whyPattern.test(targetText),
+    billingRoute,
+    routesToCost,
+    asksBillingCharge,
+    usageMode,
     asksBillingPay,
-    priorPeriod: priorPattern.test(targetText),
-    currentPeriod: currentPattern.test(targetText),
-    refersPrevious: refersPattern.test(targetText),
-    overallScope: overallPattern.test(targetText),
     mentionsUsage,
-    asksChange: ranked.asksChange,
-    hasRelative: ranked.hasRelative,
-    hasFastestGrowth: ranked.hasFastestGrowth,
-    hasCurrentSpend: ranked.hasCurrentSpend,
-    direction: ranked.direction,
-    modeSwitch,
-    ranking: ranked.ranking,
-    ambiguousRanking: ranked.ambiguousRanking,
-    rankedTarget,
     usageClause,
-    targetText,
+    ...targetFields,
+  }
+}
+
+// Enrich a single authoritative parsed intent with the resolved model ID and
+// masked text: billingRoute/routesToCost/usageClause remain locked to the
+// initial parse while model-mask-sensitive target fields are re-derived once on
+// the model-masked targetText (preventing model IDs like "model-growth",
+// "model-missing", "model-previous", or "QWEN-MAX" from colliding with keywords).
+export function enrichCostIntent(
+  parsed: ParsedCostIntent,
+  resolvedModel: string | null | undefined,
+  maskedQuestion: string
+): ParsedCostIntent {
+  const model = typeof resolvedModel === "string" ? resolvedModel : undefined
+  if (!model) {
+    const scope = resolveScope({
+      rankedTarget: parsed.rankedTarget,
+      refersPrevious: parsed.refersPrevious,
+      explicitAllModels: parsed.explicitAllModels,
+      hasTotalModifier: parsed.hasTotalModifier,
+      usageClause: parsed.usageClause,
+      hasNamedModel: false,
+    })
+    return {
+      ...parsed,
+      scope,
+      overallScope: scope === "all_models",
+      resolvedModel: undefined,
+      maskedQuestion,
+    }
+  }
+  const maskedTargetText = parsed.usageClause.plan
+    ? maskModelInText(parsed.targetText, model)
+    : parsed.usageMode === "observed_premise"
+      ? extractObservedMeasureText(maskedQuestion)
+      : maskedQuestion
+  const targetFields = analyzeTargetFields({
+    targetText: maskedTargetText,
+    billingRoute: parsed.billingRoute,
+    usageMode: parsed.usageMode,
+    usageClause: parsed.usageClause,
+    hasTotalModifierFromClause:
+      parsed.usageClause.kind === "hypothetical" && parsed.hasTotalModifier
+        ? !totalModifierPattern.test(parsed.targetText)
+        : false,
+    explicitAllModelsFromClause: parsed.usageClause.allModelsInClause,
+    hasNamedModel: true,
+  })
+  return {
+    ...parsed,
+    ...targetFields,
+    resolvedModel: model,
+    maskedQuestion,
   }
 }

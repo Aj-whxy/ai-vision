@@ -1337,6 +1337,22 @@ test("rank-by dropdown, chat direction sync (>5 models), combined scenarios, his
     "USD 50.00"
   )
 
+  // Round-2 Finding 5: "absolute cost increase" keeps direction=increase (model-d +USD 50.00).
+  await ask("Which model had the largest absolute cost increase?")
+  await expect(select).toHaveValue("increase")
+  await expect(turns.last().getByTestId("aggregate-answer")).toContainText(
+    "model-d"
+  )
+  await expect(turns.last().getByTestId("aggregate-answer")).toContainText(
+    "USD 50.00"
+  )
+  await expect(chart.getByTestId("cost-comparison-row").first()).toContainText(
+    "model-d"
+  )
+  await expect(chart.getByTestId("cost-comparison-row").first()).toContainText(
+    "+USD 50.00"
+  )
+
   // Audit P1 #1: change nouns like decline map to decrease, and conflicting directions ask for clarification.
   await ask("Which model had the largest cost decline?")
   await expect(select).toHaveValue("decrease")
@@ -1398,6 +1414,31 @@ test("rank-by dropdown, chat direction sync (>5 models), combined scenarios, his
     "(+200.00%)"
   )
 
+  // Round-2 Finding 5: negative percentage change aligns both charts on model-c (−60.00%).
+  await ask(
+    "Which model had the largest negative percentage change in spending?"
+  )
+  await expect(select).toHaveValue("growth")
+  await expect(turns.last().getByTestId("aggregate-answer")).toContainText(
+    "model-c"
+  )
+  await expect(turns.last().getByTestId("aggregate-answer")).toContainText(
+    "−60.00%"
+  )
+  await expect(chart.getByTestId("cost-comparison-row").first()).toContainText(
+    "model-c"
+  )
+  await expect(chart.getByTestId("cost-comparison-growth").first()).toHaveText(
+    "(−60.00%)"
+  )
+  const negPctReplyChart = turns.last().getByTestId("cost-comparison-chart")
+  await expect(
+    negPctReplyChart.getByTestId("cost-comparison-row").first()
+  ).toContainText("model-c")
+  await expect(
+    negPctReplyChart.getByTestId("cost-comparison-growth").first()
+  ).toHaveText("(−60.00%)")
+
   // Finding 3: combined ranking + usage scenario resolves requested ranking criterion first.
   await ask(
     "What if we increase usage by 20% for the model with the highest spend growth percentage?"
@@ -1410,6 +1451,43 @@ test("rank-by dropdown, chat direction sync (>5 models), combined scenarios, his
   )
   await expect(turns.last().getByTestId("aggregate-answer")).not.toContainText(
     "120.00"
+  )
+
+  // Round-2 Finding 3: "total" as measure modifier stays scoped to ranked model-a (USD 7.20),
+  // whereas an explicit all-models request scales total spend (USD 310 -> USD 372.00).
+  await ask(
+    "What if we increase usage by 20% for the model with the highest total spend growth percentage?"
+  )
+  await expect(turns.last().getByTestId("aggregate-answer")).toContainText(
+    "model-a"
+  )
+  await expect(turns.last().getByTestId("aggregate-answer")).toContainText(
+    "USD 7.20"
+  )
+  await expect(turns.last().getByTestId("aggregate-answer")).not.toContainText(
+    "372.00"
+  )
+
+  await ask("What if we increase overall usage by 20%?")
+  await expect(turns.last().getByTestId("aggregate-answer")).toContainText(
+    "USD 372.00"
+  )
+  await expect(turns.last().getByTestId("aggregate-answer")).not.toContainText(
+    "model-a"
+  )
+
+  // Round-2 Finding 5: +20% on largest absolute cost increase scales model-d (USD 50 -> USD 60.00).
+  await ask(
+    "What if we increase usage by 20% for the model with the largest absolute cost increase?"
+  )
+  await expect(turns.last().getByTestId("aggregate-answer")).toContainText(
+    "model-d"
+  )
+  await expect(turns.last().getByTestId("aggregate-answer")).toContainText(
+    "USD 60.00"
+  )
+  await expect(turns.last().getByTestId("aggregate-answer")).not.toContainText(
+    "48.00"
   )
 
   await ask(
@@ -1484,6 +1562,21 @@ test("rank-by dropdown, chat direction sync (>5 models), combined scenarios, his
     uiText("en-US", "traceAssistant.costQA.usagePremiseUnverified")
   )
   await expect(f4).not.toContainText("48.00")
+
+  // Round-2 Finding 4: declarative observed premise + "actual total cost change" stays measured (NOT USD 48.00).
+  await ask(
+    "We saw model-c usage rise by 20%. What is the actual total cost change?"
+  )
+  const f4Observed = turns.last().getByTestId("aggregate-answer")
+  await expect(f4Observed).toContainText("model-c")
+  await expect(f4Observed).toContainText("USD 100.00")
+  await expect(f4Observed).toContainText("USD 40.00")
+  await expect(f4Observed).toContainText("−USD 60.00")
+  await expect(f4Observed).toContainText("−60.00%")
+  await expect(f4Observed).toContainText(
+    uiText("en-US", "traceAssistant.costQA.usagePremiseUnverified")
+  )
+  await expect(f4Observed).not.toContainText("48.00")
   expect(fixture.unexpected).toEqual([])
 })
 
@@ -1663,10 +1756,13 @@ test("usage scenarios stay strictly local even with a model selected and excerpt
     page,
     true
   )
+  const paymentNotice = uiText("en-US", "traceAssistant.costQA.payment")
   const answers = panel.getByTestId("aggregate-answer")
   let count = 0
-  for (const [q, expected] of [
-    ["How much did we pay?", "USD 1.25"],
+  for (const [q, expected, extra] of [
+    ["How much did we pay?", "USD 1.25", paymentNotice],
+    ["How much did they charge us?", "USD 1.25", paymentNotice],
+    ["How much were we charged?", "USD 1.25", paymentNotice],
     [
       "If we double usage, how much will we pay?",
       uiText("en-US", "traceAssistant.costQA.reduction"),
@@ -1678,25 +1774,37 @@ test("usage scenarios stay strictly local even with a model selected and excerpt
     ["把用量降到基线的 20%，费用是多少？", "USD 0.25"],
     ["如果用量降到 20%，费用是多少？", "USD 0.25"],
     ["如果把用量降到基线的 20% 呢？", "USD 0.25"],
-  ]) {
+  ] as const) {
     await askWithExcerpt(q)
     await expect(answers, q).toHaveCount(++count)
     await expect(answers.last(), q).toContainText(expected)
+    if (extra) await expect(answers.last(), q).toContainText(extra)
     await panel.getByTestId("page-scope").click()
     await expect(panel.getByTestId("trace-excerpts")).toHaveText(
       uiText("en-US", "traceAssistant.attach")
     )
   }
   await panel.getByTestId("ask-cost").click()
+  await panel
+    .getByRole("button", {
+      name: uiText("en-US", "traceAssistant.clear"),
+      exact: true,
+    })
+    .click()
+  await expect(answers).toHaveCount(0)
+  count = 0
   const costInput = panel.getByTestId("aggregate-input")
-  for (const [q, expected] of [
+  for (const [q, expected, extra] of [
+    ["How much did they charge us?", "USD 1.25", paymentNotice],
+    ["How much were we charged?", "USD 1.25", paymentNotice],
     ["If usage goes up by 20%, how much will we pay?", "USD 1.50"],
     ["如果把用量降到基线的 20% 呢？", "USD 0.25"],
-  ]) {
+  ] as const) {
     await costInput.fill(q)
     await costInput.press("Enter")
     await expect(answers, q).toHaveCount(++count)
     await expect(answers.last(), q).toContainText(expected)
+    if (extra) await expect(answers.last(), q).toContainText(extra)
   }
   expect(asks).toEqual([])
   expect(fixture.unexpected).toEqual([])
@@ -1762,9 +1870,35 @@ for (const [locale, theme, width] of [
       animations: "disabled",
     })
 
-    // Finding 8: on narrow 390px en-US panel, verify identical SVG track widths
-    // and strictly monotonic / equal fill pixel widths without extra page reloads.
+    // Finding 8: on narrow 390px en-US panel, verify Finding 3 total-266 parity (USD 7.20 vs USD 319.20)
+    // and identical SVG track widths / monotonic fill pixel widths without extra page reloads.
     if (locale === "en-US") {
+      const chatInput = panel.getByTestId("aggregate-input")
+      const chatTurns = panel.getByTestId("aggregate-turn")
+      await chatInput.fill(
+        "What if we increase usage by 20% for the model with the highest total spend growth percentage?"
+      )
+      await chatInput.press("Enter")
+      await expect(
+        chatTurns.last().getByTestId("aggregate-answer")
+      ).toContainText("model-a")
+      await expect(
+        chatTurns.last().getByTestId("aggregate-answer")
+      ).toContainText("USD 7.20")
+      await expect(
+        chatTurns.last().getByTestId("aggregate-answer")
+      ).not.toContainText("319.20")
+      await chatInput.fill(
+        "What if we increase total usage across all models by 20%?"
+      )
+      await chatInput.press("Enter")
+      await expect(
+        chatTurns.last().getByTestId("aggregate-answer")
+      ).toContainText("USD 319.20")
+      await expect(
+        chatTurns.last().getByTestId("aggregate-answer")
+      ).not.toContainText("model-a")
+
       const narrowCases: {
         model: string
         prev: CustomModelItem[]

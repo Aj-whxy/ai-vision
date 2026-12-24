@@ -15,7 +15,6 @@ import {
   type GrowthDirection,
   type Translate,
 } from "./aggregateTypes.ts"
-import { asksCost, costIntent } from "./costIntent.ts"
 import {
   comparisonTitleKey,
   costDelta,
@@ -28,6 +27,7 @@ import {
 } from "./costAnalysis.ts"
 import {
   bpsToDecimal,
+  enrichCostIntent,
   parseCostIntent,
   type ParsedCostIntent,
   type RankRequest,
@@ -77,18 +77,24 @@ function samePrimaryMetric(
   return diffA * sb.left === diffB * sa.left
 }
 
+const bareContextFollowUp =
+  /^(?:(?:what|how)\s+about|and(?:\s+for)?|for|in|from|那|那么|换|看下?|看看|では|じゃあ)?\s*(?:the\s+)?(?:(?:previous|prior|last|current|this)\s+(?:period|window|range)|now|上(?:一|个|一个)?(?:期|时段|周期|时间段)|前一时段|前期|本期|当前|这(?:个|一)?时段|今期|今回|現在|前の期間|前回|直前|it|its|that\s+model|this\s+model|that\s+one|它|该模型|这个模型|那个模型|これ|それ|そのモデル)(?:\s+(?:in\s+(?:the\s+)?(?:previous|prior|last|current|this)\s+(?:period|window|range)|上(?:一|个|一个)?(?:期|时段|周期|时间段)|前期|本期|当前|今期|前の期間))?[\s的は呢吗？?。!！]*$/i
+
+const bareWhyFollowUp =
+  /^(?:why(?:\s+(?:is\s+that|was\s+that|did\s+(?:it|that)(?:\s+happen)?))?|what\s+(?:drove|caused)\s+(?:it|that)|为什么|为何|原因是什么|なぜ|どうして|理由は)[\s？?。!！]*$/i
+
 function intent(
   q: string,
   parsed: ParsedCostIntent,
-  cost: ReturnType<typeof costIntent>,
   previous?: AggregateReply
 ) {
+  if (parsed.billingRoute === "measurement") return "unsupported"
   if (parsed.usageClause.kind === "hypothetical") return "savings"
   if (parsed.gaps) return "gaps"
   if (parsed.coverage) return "coverage"
   if (parsed.modeSwitch)
     return parsed.modeSwitch.mode === "current" ? "rank" : "drivers"
-  const spend = cost === "cost" || /how much/i.test(q)
+  const spend = parsed.billingRoute === "cost"
   const allCalls =
     /(?:模型|所有|全部)调用|モデル呼び出し|\b(?:all|model) calls\b/i.test(q)
   const allowsHistoricalUsage =
@@ -117,15 +123,24 @@ function intent(
     return "change"
   if (parsed.asksWhy && !parsed.asksChange && previous?.topic === "gaps")
     return "gaps"
-  if (parsed.asksWhy) return "drivers"
+  if (
+    parsed.asksWhy &&
+    (spend ||
+      parsed.asksChange ||
+      (previous?.supported && bareWhyFollowUp.test(q.trim())))
+  )
+    return "drivers"
   if (parsed.asksChange || parsed.hasFastestGrowth || parsed.hasRelative)
     return parsed.rankedTarget ? "drivers" : "change"
   if (parsed.rankedTarget) return "rank"
   if (spend) return "total"
-  if (parsed.priorPeriod || parsed.currentPeriod || parsed.refersPrevious) {
+  if (
+    previous &&
+    (parsed.priorPeriod || parsed.currentPeriod || parsed.refersPrevious) &&
+    bareContextFollowUp.test(q.trim())
+  ) {
     if (
       !parsed.refersPrevious &&
-      previous &&
       ["coverage", "gaps", "rank"].includes(previous.topic)
     )
       return previous.topic
@@ -177,18 +192,33 @@ export function answerCost(
   })
   const { periods } = result
   const window = result.kind === "window"
-  const earlyParsed = parseCostIntent(question, {
+  const refuse = (key: string): AggregateReply => ({
+    topic: "unsupported",
+    supported: false,
+    text: tr(key),
+    followUps: [tr("askTotal"), tr("askCoverage")],
+  })
+  // Single authoritative local billing parse shared with Q&A routing;
+  // enrich this same parsed intent with the resolved model ID below.
+  const baseParsed = parseCostIntent(question, {
     allowBareScenarioFollowUp: previous?.topic === "savings",
     allowModelTokens: true,
   })
+  // Trace costs do not establish a payment, even when a total is available.
+  if (baseParsed.billingRoute === "payment") {
+    return {
+      ...refuse("unsupported"),
+      text: tr("payment") + " " + tr("unsupported"),
+    }
+  }
   const comparePeriods =
-    earlyParsed.asksChange ||
-    earlyParsed.asksWhy ||
-    (earlyParsed.ranking !== null && earlyParsed.ranking.mode !== "current")
+    baseParsed.asksChange ||
+    baseParsed.asksWhy ||
+    (baseParsed.ranking !== null && baseParsed.ranking.mode !== "current")
   const usePrevious =
-    earlyParsed.priorPeriod ||
-    (!earlyParsed.currentPeriod &&
-      earlyParsed.refersPrevious &&
+    baseParsed.priorPeriod ||
+    (!baseParsed.currentPeriod &&
+      baseParsed.refersPrevious &&
       previous?.period === "previous")
   const targets = comparePeriods
     ? periods
@@ -203,24 +233,9 @@ export function answerCost(
     t
   )
   const q = masked.replaceAll("％", "%")
-  const refuse = (key: string): AggregateReply => ({
-    topic: "unsupported",
-    supported: false,
-    text: tr(key),
-    followUps: [tr("askTotal"), tr("askCoverage")],
-  })
-  // Trace costs do not establish a payment, even when a total is available.
-  const cost = costIntent(q)
-  if (cost === "payment") {
-    return {
-      ...refuse("unsupported"),
-      text: tr("payment") + " " + tr("unsupported"),
-    }
-  }
-  const parsed = parseCostIntent(q, {
-    allowBareScenarioFollowUp: previous?.topic === "savings",
-  })
+  const parsed = enrichCostIntent(baseParsed, mentioned, q)
   const ranked = parsed.rankedTarget
+  const maskedTargetText = parsed.targetText
   if (outOfRange(q))
     return window
       ? { ...refuse("unsupported"), text: t("traceAssistant.rangeQA.scope") }
@@ -229,33 +244,24 @@ export function answerCost(
     unsupportedDimension(q) ||
     (result.kind !== "trace" && /轨迹|トレース|\btraces?\b/i.test(q)) ||
     (result.kind !== "session" && /会话|セッション|\bsessions?\b/i.test(q)) ||
-    (superlative.test(parsed.targetText) && !ranked) ||
+    (superlative.test(maskedTargetText) && !ranked) ||
     /当前页|本页|每[次日小时]|按[小时用户]|本ページ|this page|budget|share of|输入|输出|平均|单价|预测|耗时|失败|错误|趋势|エラー|推移|単価|平均|時間別|trend|average|hours?|per (token|user)|by user|latency|error|failed|forecast|input|output/i.test(
       q
     )
   )
     return refuse("unsupported")
   if (clarification) return clarification
-  // Only a bare identifier (possibly a follow-up) implies its cost.
-  // An unrecognized unit or explicitly different measure must never become money.
-  if (
-    /花(?:了|费)\s*(?:多少|几)\s*(?!钱|元|块)[^\s？?。.！!，,]/.test(
-      q.trim()
-    ) &&
-    !asksCost(q.replace(/花(?:了|费)\s*(?:多少|几)/, ""))
-  )
-    return refuse("unsupported")
   const bare =
     /^(?:那|那么|では|じゃあ|what about|how about)?[\s的は呢？?。]*$/i.test(
       q.trim()
     )
   const topic =
-    intent(q, parsed, cost, previous) ??
-    (mentioned && bare ? "total" : "unsupported")
+    intent(q, parsed, previous) ?? (mentioned && bare ? "total" : "unsupported")
   if (topic === "unsupported" || (topic !== "coverage" && /占比|割合/.test(q)))
     return refuse("unsupported")
   if (
     mentioned === null ||
+    parsed.scope === "ambiguous" ||
     (window && parsed.refersPrevious && !previous?.model && !mentioned)
   )
     return refuse("target")
@@ -860,6 +866,7 @@ export function answerCost(
       reply.text += " " + t("traceAssistant.rangeQA.noCause")
     if (parsed.usageClause.hasUsagePremise)
       reply.text += " " + tr("usagePremiseUnverified")
+    if (parsed.asksBillingCharge) reply.text += " " + tr("payment")
     if (topic === "drivers")
       reply.text +=
         " " +
@@ -982,6 +989,7 @@ export function answerCost(
   }
 
   reply.text = tr("total", { scope, name, amount: money(total, c.currency) })
+  if (parsed.asksBillingCharge) reply.text += " " + tr("payment")
   const [before, after] = periods.map(price)
   const delta =
     before && after && periods.every((p) => p.coverage.additive)

@@ -8,7 +8,19 @@ import {
   analyzeCosts,
   type CostAnalysis,
 } from "../src/components/traces/assistant/costAnalysis.ts"
-import { asksCost } from "../src/components/traces/assistant/costIntent.ts"
+import {
+  asksCost,
+  costIntent,
+} from "../src/components/traces/assistant/costIntent.ts"
+import {
+  parseCostIntent,
+  type ChangeDirection,
+  type CostBasis,
+  type CostMeasure,
+  type CostScope,
+  type RankRequest,
+  type UsageMode,
+} from "../src/components/traces/assistant/costParser.ts"
 import { answerCost } from "../src/components/traces/assistant/costQuestions.ts"
 import type { AggregateReply } from "../src/components/traces/assistant/aggregateTypes.ts"
 
@@ -2099,5 +2111,1408 @@ test("audit regressions: change nouns, ambiguous rankings, billing pay routing, 
     assert.equal(reply.topic, "savings", q)
     if (expectedModel) assert.equal(reply.model, expectedModel, q)
     assert.equal(reply.chart?.rows[1].value, expectedAfter, q)
+  }
+})
+
+test("round-2 Finding 2 (table-driven): single authoritative billing route handles active/passive verbs locally with debit distinction and keeps non-billing controls out", async () => {
+  const { costCoverage } = usage("1.25", 1)
+  const trace = await analyzeCosts(
+    { kind: "trace", evidence: { coverage: costCoverage, total: "1.25" } },
+    new AbortController().signal,
+    () => assert.fail("trace analysis must stay local")
+  )
+  const win = await multiModelWindow()
+  const traceConvs = {
+    "en-US": await conversation(trace, "en-US"),
+    "zh-CN": await conversation(trace, "zh-CN"),
+    "ja-JP": await conversation(trace, "ja-JP"),
+  }
+  const winEn = await conversation(win, "en-US")
+
+  type BillingCase = {
+    locale: "en-US" | "zh-CN" | "ja-JP"
+    question: string
+    expectedRoute: "cost" | "payment" | "measurement" | "unknown"
+    expectedRoutesToCost: boolean
+    expectedChargeNote: boolean
+    expectedScope: CostScope
+    expectedMeasure: CostMeasure
+    expectedBasis: CostBasis
+    expectedSupported: boolean
+    expectAmount?: boolean
+    expectDebitDistinction?: boolean
+  }
+
+  const billingTable: BillingCase[] = [
+    // Paired active & passive charge/bill/pay wordings (EN/ZH/JA)
+    {
+      locale: "en-US",
+      question: "How much did they charge us?",
+      expectedRoute: "cost",
+      expectedRoutesToCost: true,
+      expectedChargeNote: true,
+      expectedScope: "implicit",
+      expectedMeasure: "total_spend",
+      expectedBasis: "monetary",
+      expectedSupported: true,
+      expectAmount: true,
+      expectDebitDistinction: true,
+    },
+    {
+      locale: "en-US",
+      question: "How much were we charged?",
+      expectedRoute: "cost",
+      expectedRoutesToCost: true,
+      expectedChargeNote: true,
+      expectedScope: "implicit",
+      expectedMeasure: "total_spend",
+      expectedBasis: "monetary",
+      expectedSupported: true,
+      expectAmount: true,
+      expectDebitDistinction: true,
+    },
+    {
+      locale: "en-US",
+      question: "How much are we being charged?",
+      expectedRoute: "cost",
+      expectedRoutesToCost: true,
+      expectedChargeNote: true,
+      expectedScope: "implicit",
+      expectedMeasure: "total_spend",
+      expectedBasis: "monetary",
+      expectedSupported: true,
+      expectAmount: true,
+      expectDebitDistinction: true,
+    },
+    {
+      locale: "en-US",
+      question: "How much have we been charged?",
+      expectedRoute: "cost",
+      expectedRoutesToCost: true,
+      expectedChargeNote: true,
+      expectedScope: "implicit",
+      expectedMeasure: "total_spend",
+      expectedBasis: "monetary",
+      expectedSupported: true,
+      expectAmount: true,
+      expectDebitDistinction: true,
+    },
+    {
+      locale: "en-US",
+      question: "How much were we billed?",
+      expectedRoute: "cost",
+      expectedRoutesToCost: true,
+      expectedChargeNote: true,
+      expectedScope: "implicit",
+      expectedMeasure: "total_spend",
+      expectedBasis: "monetary",
+      expectedSupported: true,
+      expectAmount: true,
+      expectDebitDistinction: true,
+    },
+    {
+      locale: "en-US",
+      question: "What was the total bill?",
+      expectedRoute: "cost",
+      expectedRoutesToCost: true,
+      expectedChargeNote: true,
+      expectedScope: "all_models",
+      expectedMeasure: "total_spend",
+      expectedBasis: "monetary",
+      expectedSupported: true,
+      expectAmount: true,
+      expectDebitDistinction: true,
+    },
+    {
+      locale: "en-US",
+      question: "How much did we pay?",
+      expectedRoute: "cost",
+      expectedRoutesToCost: true,
+      expectedChargeNote: true,
+      expectedScope: "implicit",
+      expectedMeasure: "total_spend",
+      expectedBasis: "monetary",
+      expectedSupported: true,
+      expectAmount: true,
+      expectDebitDistinction: true,
+    },
+    {
+      locale: "en-US",
+      question: "How much have we paid?",
+      expectedRoute: "cost",
+      expectedRoutesToCost: true,
+      expectedChargeNote: true,
+      expectedScope: "implicit",
+      expectedMeasure: "total_spend",
+      expectedBasis: "monetary",
+      expectedSupported: true,
+      expectAmount: true,
+      expectDebitDistinction: true,
+    },
+    {
+      locale: "zh-CN",
+      question: "这条轨迹账单是多少？",
+      expectedRoute: "cost",
+      expectedRoutesToCost: true,
+      expectedChargeNote: true,
+      expectedScope: "implicit",
+      expectedMeasure: "total_spend",
+      expectedBasis: "monetary",
+      expectedSupported: true,
+      expectAmount: true,
+      expectDebitDistinction: true,
+    },
+    {
+      locale: "ja-JP",
+      question: "いくら請求されましたか？",
+      expectedRoute: "cost",
+      expectedRoutesToCost: true,
+      expectedChargeNote: true,
+      expectedScope: "implicit",
+      expectedMeasure: "total_spend",
+      expectedBasis: "monetary",
+      expectedSupported: true,
+      expectAmount: true,
+      expectDebitDistinction: true,
+    },
+    // Recorded trace spend without charge/bill wording
+    {
+      locale: "en-US",
+      question: "How much did this trace cost?",
+      expectedRoute: "cost",
+      expectedRoutesToCost: true,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "total_spend",
+      expectedBasis: "monetary",
+      expectedSupported: true,
+      expectAmount: true,
+      expectDebitDistinction: false,
+    },
+    // Explicit account-debit verification still refuses without fabricating a payment
+    {
+      locale: "zh-CN",
+      question: "实际付款是多少？",
+      expectedRoute: "payment",
+      expectedRoutesToCost: true,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "none",
+      expectedBasis: "none",
+      expectedSupported: false,
+      expectAmount: false,
+      expectDebitDistinction: true,
+    },
+    {
+      locale: "zh-CN",
+      question: "账户余额扣了 20 元吗？",
+      expectedRoute: "payment",
+      expectedRoutesToCost: true,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "none",
+      expectedBasis: "none",
+      expectedSupported: false,
+      expectAmount: false,
+      expectDebitDistinction: true,
+    },
+    // Non-billing controls must stay out of Cost in BOTH Q&A routing and answerCost
+    {
+      locale: "en-US",
+      question: "Why did the payment API fail?",
+      expectedRoute: "unknown",
+      expectedRoutesToCost: false,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "none",
+      expectedBasis: "none",
+      expectedSupported: false,
+    },
+    {
+      locale: "en-US",
+      question: "Is the battery charged?",
+      expectedRoute: "unknown",
+      expectedRoutesToCost: false,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "none",
+      expectedBasis: "none",
+      expectedSupported: false,
+    },
+    {
+      locale: "en-US",
+      question: "Why is the battery charging slowly?",
+      expectedRoute: "unknown",
+      expectedRoutesToCost: false,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "none",
+      expectedBasis: "none",
+      expectedSupported: false,
+    },
+    {
+      locale: "en-US",
+      question: "Who is in charge of this service?",
+      expectedRoute: "unknown",
+      expectedRoutesToCost: false,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "none",
+      expectedBasis: "none",
+      expectedSupported: false,
+    },
+    {
+      locale: "en-US",
+      question: "Inspect the JSON payload",
+      expectedRoute: "unknown",
+      expectedRoutesToCost: false,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "none",
+      expectedBasis: "none",
+      expectedSupported: false,
+    },
+    {
+      locale: "en-US",
+      question: "What did we pay attention to?",
+      expectedRoute: "unknown",
+      expectedRoutesToCost: false,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "none",
+      expectedBasis: "none",
+      expectedSupported: false,
+    },
+    {
+      locale: "en-US",
+      question: "How much time did we spend?",
+      expectedRoute: "measurement",
+      expectedRoutesToCost: false,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "none",
+      expectedBasis: "none",
+      expectedSupported: false,
+    },
+    {
+      locale: "en-US",
+      question: "How many tokens were spent?",
+      expectedRoute: "measurement",
+      expectedRoutesToCost: false,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "none",
+      expectedBasis: "none",
+      expectedSupported: false,
+    },
+    {
+      locale: "en-US",
+      question: "Why did the billing API fail?",
+      expectedRoute: "unknown",
+      expectedRoutesToCost: false,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "none",
+      expectedBasis: "none",
+      expectedSupported: false,
+    },
+    {
+      locale: "ja-JP",
+      question: "支払いAPIがエラーになった",
+      expectedRoute: "unknown",
+      expectedRoutesToCost: false,
+      expectedChargeNote: false,
+      expectedScope: "implicit",
+      expectedMeasure: "none",
+      expectedBasis: "none",
+      expectedSupported: false,
+    },
+  ]
+
+  for (const row of billingTable) {
+    const parsed = parseCostIntent(row.question, { allowModelTokens: true })
+    assert.equal(parsed.billingRoute, row.expectedRoute, row.question)
+    assert.equal(parsed.routesToCost, row.expectedRoutesToCost, row.question)
+    assert.equal(parsed.asksBillingCharge, row.expectedChargeNote, row.question)
+    assert.equal(parsed.scope, row.expectedScope, row.question)
+    assert.equal(parsed.measure, row.expectedMeasure, row.question)
+    assert.equal(parsed.direction, "none", row.question)
+    assert.equal(parsed.basis, row.expectedBasis, row.question)
+    assert.equal(parsed.usageMode, "none", row.question)
+    assert.equal(parsed.ranking, null, row.question)
+
+    assert.equal(costIntent(row.question), row.expectedRoute, row.question)
+    assert.equal(asksCost(row.question), row.expectedRoutesToCost, row.question)
+
+    const conv = traceConvs[row.locale]
+    const reply = conv.ask(row.question)
+    assert.equal(reply.supported, row.expectedSupported, row.question)
+    if (row.expectAmount) {
+      assert.equal(reply.topic, "total", row.question)
+      assert.match(reply.text, /USD 1\.25/, row.question)
+    } else if (row.expectAmount === false) {
+      assert.doesNotMatch(reply.text, /1\.25/, row.question)
+    }
+    if (row.expectDebitDistinction) {
+      assert.ok(
+        reply.text.includes(conv.prompt.payment),
+        `expected debit distinction in: ${reply.text}`
+      )
+    } else if (row.expectDebitDistinction === false) {
+      assert.ok(
+        !reply.text.includes(conv.prompt.payment),
+        `unexpected debit distinction in: ${reply.text}`
+      )
+    }
+    if (!row.expectedRoutesToCost) {
+      assert.equal(
+        winEn.ask(row.question).supported,
+        false,
+        `window Cost must also reject non-billing control: ${row.question}`
+      )
+    }
+  }
+})
+
+test("round-2 Findings 3, 4, 5 (table-driven): orthogonal scope, measure, direction, basis, and usageMode across EN/ZH/JA", async () => {
+  const sixModels = await customWindow(
+    [
+      { value: "model-a", amount: "2", calls: 2 },
+      { value: "model-b", amount: "80", calls: 8 },
+      { value: "model-c", amount: "100", calls: 10 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ],
+    [
+      { value: "model-a", amount: "6", calls: 6 },
+      { value: "model-b", amount: "100", calls: 10 },
+      { value: "model-c", amount: "40", calls: 4 },
+      { value: "model-d", amount: "50", calls: 5 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ]
+  )
+  const convs = {
+    "en-US": await conversation(sixModels, "en-US"),
+    "zh-CN": await conversation(sixModels, "zh-CN"),
+    "ja-JP": await conversation(sixModels, "ja-JP"),
+  }
+
+  type StructuredCase = {
+    label: string
+    locale: "en-US" | "zh-CN" | "ja-JP"
+    question: string
+    expected: {
+      routesToCost: boolean
+      scope: CostScope
+      measure: CostMeasure
+      direction: ChangeDirection
+      basis: CostBasis
+      usageMode: UsageMode
+      ranking: RankRequest | null
+      supported: boolean
+      topic?: string
+      model?: string
+      rankMode?: string
+      rankDirection?: string
+      chartValues?: number[]
+      textMatch?: RegExp
+      textNotMatch?: RegExp
+    }
+  }
+
+  const cases: StructuredCase[] = [
+    // === Finding 3: "total" / "总" / "合計" as measure modifier vs all-models scope ===
+    {
+      label: "F3 EN ranked growth with 'total'",
+      locale: "en-US",
+      question:
+        "What if we increase usage by 20% for the model with the highest total spend growth percentage?",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "usage_scenario",
+        direction: "increase",
+        basis: "percentage",
+        usageMode: "hypothetical",
+        ranking: { mode: "growth", growthDirection: "increase" },
+        supported: true,
+        topic: "savings",
+        model: "model-a",
+        chartValues: [6, 7.2],
+        textMatch: /USD 7\.20/,
+      },
+    },
+    {
+      label: "F3 EN ranked growth without 'total'",
+      locale: "en-US",
+      question:
+        "What if we increase usage by 20% for the model with the highest spend growth percentage?",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "usage_scenario",
+        direction: "increase",
+        basis: "percentage",
+        usageMode: "hypothetical",
+        ranking: { mode: "growth", growthDirection: "increase" },
+        supported: true,
+        topic: "savings",
+        model: "model-a",
+        chartValues: [6, 7.2],
+        textMatch: /USD 7\.20/,
+      },
+    },
+    {
+      label: "F3 EN ranked current spend with 'total'",
+      locale: "en-US",
+      question:
+        "What if we increase usage by 20% for the model with the highest total spend?",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "usage_scenario",
+        direction: "none",
+        basis: "monetary",
+        usageMode: "hypothetical",
+        ranking: { mode: "current" },
+        supported: true,
+        topic: "savings",
+        model: "model-b",
+        chartValues: [100, 120],
+        textMatch: /USD 120\.00/,
+      },
+    },
+    {
+      label: "F3 ZH ranked growth with 总费用",
+      locale: "zh-CN",
+      question: "如果总费用增长率最高的模型用量增加 20%，费用是多少？",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "usage_scenario",
+        direction: "increase",
+        basis: "percentage",
+        usageMode: "hypothetical",
+        ranking: { mode: "growth", growthDirection: "increase" },
+        supported: true,
+        topic: "savings",
+        model: "model-a",
+        chartValues: [6, 7.2],
+        textMatch: /USD 7\.20/,
+      },
+    },
+    {
+      label: "F3 JA ranked growth with 合計費用",
+      locale: "ja-JP",
+      question: "合計費用の増加率が最も高いモデルの利用量を 20% 増加すると？",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "usage_scenario",
+        direction: "increase",
+        basis: "percentage",
+        usageMode: "hypothetical",
+        ranking: { mode: "growth", growthDirection: "increase" },
+        supported: true,
+        topic: "savings",
+        model: "model-a",
+        chartValues: [6, 7.2],
+        textMatch: /USD 7\.20/,
+      },
+    },
+    {
+      label: "F3 EN explicit overall usage -> all models",
+      locale: "en-US",
+      question: "What if we increase overall usage by 20%?",
+      expected: {
+        routesToCost: true,
+        scope: "all_models",
+        measure: "usage_scenario",
+        direction: "none",
+        basis: "monetary",
+        usageMode: "hypothetical",
+        ranking: null,
+        supported: true,
+        topic: "savings",
+        model: undefined,
+        chartValues: [266, 319.2],
+        textMatch: /USD 319\.20/,
+      },
+    },
+    {
+      label: "F3 EN explicit total usage across all models -> all models",
+      locale: "en-US",
+      question: "What if we increase total usage across all models by 20%?",
+      expected: {
+        routesToCost: true,
+        scope: "all_models",
+        measure: "usage_scenario",
+        direction: "none",
+        basis: "monetary",
+        usageMode: "hypothetical",
+        ranking: null,
+        supported: true,
+        topic: "savings",
+        model: undefined,
+        chartValues: [266, 319.2],
+        textMatch: /USD 319\.20/,
+      },
+    },
+    {
+      label: "F3 ZH explicit all models usage -> all models",
+      locale: "zh-CN",
+      question: "如果全部模型的总用量增加 20%，费用是多少？",
+      expected: {
+        routesToCost: true,
+        scope: "all_models",
+        measure: "usage_scenario",
+        direction: "none",
+        basis: "monetary",
+        usageMode: "hypothetical",
+        ranking: null,
+        supported: true,
+        topic: "savings",
+        model: undefined,
+        chartValues: [266, 319.2],
+        textMatch: /USD 319\.20/,
+      },
+    },
+    {
+      label: "F3 JA explicit all models usage -> all models",
+      locale: "ja-JP",
+      question: "全モデルの利用量を 20% 増加すると？",
+      expected: {
+        routesToCost: true,
+        scope: "all_models",
+        measure: "usage_scenario",
+        direction: "none",
+        basis: "monetary",
+        usageMode: "hypothetical",
+        ranking: null,
+        supported: true,
+        topic: "savings",
+        model: undefined,
+        chartValues: [266, 319.2],
+        textMatch: /USD 319\.20/,
+      },
+    },
+    {
+      label: "F3 contradictory overall + named model asks clarification",
+      locale: "en-US",
+      question: "What if we increase overall usage by 20% for model-a?",
+      expected: {
+        routesToCost: true,
+        scope: "ambiguous",
+        measure: "usage_scenario",
+        direction: "none",
+        basis: "monetary",
+        usageMode: "hypothetical",
+        ranking: null,
+        supported: false,
+      },
+    },
+    {
+      label:
+        "F3 contradictory across all models + named model asks clarification",
+      locale: "en-US",
+      question:
+        "What if we increase usage across all models by 20% for model-a?",
+      expected: {
+        routesToCost: true,
+        scope: "ambiguous",
+        measure: "usage_scenario",
+        direction: "none",
+        basis: "monetary",
+        usageMode: "hypothetical",
+        ranking: null,
+        supported: false,
+      },
+    },
+
+    // === Finding 4: Observed change with 'total' / 总 / 合計 vs future forecast ===
+    {
+      label: "F4 EN observed premise without 'total'",
+      locale: "en-US",
+      question:
+        "We saw model-c usage rise by 20%. What is the actual cost change?",
+      expected: {
+        routesToCost: true,
+        scope: "named_model",
+        measure: "spend_change",
+        direction: "undirected",
+        basis: "monetary",
+        usageMode: "observed_premise",
+        ranking: null,
+        supported: true,
+        topic: "change",
+        model: "model-c",
+        chartValues: [100, 40],
+        textMatch:
+          /USD 100\.00.*USD 40\.00.*−USD 60\.00.*−60\.00%.*cannot be verified from cost totals alone/i,
+        textNotMatch: /USD 48\.00/,
+      },
+    },
+    {
+      label: "F4 EN observed premise with 'total'",
+      locale: "en-US",
+      question:
+        "We saw model-c usage rise by 20%. What is the actual total cost change?",
+      expected: {
+        routesToCost: true,
+        scope: "named_model",
+        measure: "spend_change",
+        direction: "undirected",
+        basis: "monetary",
+        usageMode: "observed_premise",
+        ranking: null,
+        supported: true,
+        topic: "change",
+        model: "model-c",
+        chartValues: [100, 40],
+        textMatch:
+          /USD 100\.00.*USD 40\.00.*−USD 60\.00.*−60\.00%.*cannot be verified from cost totals alone/i,
+        textNotMatch: /USD 48\.00/,
+      },
+    },
+    {
+      label: "F4 EN Observed 20% usage growth + total spend change",
+      locale: "en-US",
+      question:
+        "Observed 20% usage growth on model-c; what was total spend change?",
+      expected: {
+        routesToCost: true,
+        scope: "named_model",
+        measure: "spend_change",
+        direction: "undirected",
+        basis: "monetary",
+        usageMode: "observed_premise",
+        ranking: null,
+        supported: true,
+        topic: "change",
+        model: "model-c",
+        chartValues: [100, 40],
+        textMatch:
+          /USD 100\.00.*USD 40\.00.*−USD 60\.00.*−60\.00%.*cannot be verified from cost totals alone/i,
+        textNotMatch: /USD 48\.00/,
+      },
+    },
+    {
+      label: "F4 ZH observed premise with 实际总费用变化",
+      locale: "zh-CN",
+      question: "我们看到 model-c 用量上涨了 20%，实际总费用变化是多少？",
+      expected: {
+        routesToCost: true,
+        scope: "named_model",
+        measure: "spend_change",
+        direction: "undirected",
+        basis: "monetary",
+        usageMode: "observed_premise",
+        ranking: null,
+        supported: true,
+        topic: "change",
+        model: "model-c",
+        chartValues: [100, 40],
+        textMatch:
+          /USD 100\.00.*USD 40\.00.*−USD 60\.00.*−60\.00%.*无法核实所述的用量变化/,
+        textNotMatch: /USD 48\.00/,
+      },
+    },
+    {
+      label: "F4 JA observed premise with 実際の合計費用の変化",
+      locale: "ja-JP",
+      question:
+        "model-c の利用量が 20% 増えたのを見ました。実際の合計費用の変化は？",
+      expected: {
+        routesToCost: true,
+        scope: "named_model",
+        measure: "spend_change",
+        direction: "undirected",
+        basis: "monetary",
+        usageMode: "observed_premise",
+        ranking: null,
+        supported: true,
+        topic: "change",
+        model: "model-c",
+        chartValues: [100, 40],
+        textMatch:
+          /USD 100\.00.*USD 40\.00.*−USD 60\.00.*−60\.00%.*利用量の変化を確認できません/,
+        textNotMatch: /USD 48\.00/,
+      },
+    },
+    {
+      label: "F4 EN future hypothetical increase still forecasts USD 48",
+      locale: "en-US",
+      question: "What if model-c usage increases by 20%?",
+      expected: {
+        routesToCost: true,
+        scope: "named_model",
+        measure: "usage_scenario",
+        direction: "none",
+        basis: "monetary",
+        usageMode: "hypothetical",
+        ranking: null,
+        supported: true,
+        topic: "savings",
+        model: "model-c",
+        chartValues: [40, 48],
+        textMatch: /USD 48\.00/,
+      },
+    },
+    {
+      label:
+        "F4 EN future conditional with 'actual total cost' still forecasts",
+      locale: "en-US",
+      question:
+        "If we reduce model-s usage by 20%, what would the actual total cost be?",
+      expected: {
+        routesToCost: true,
+        scope: "named_model",
+        measure: "usage_scenario",
+        direction: "none",
+        basis: "monetary",
+        usageMode: "hypothetical",
+        ranking: null,
+        supported: true,
+        topic: "savings",
+        model: "model-s",
+        chartValues: [60, 48],
+        textMatch: /USD 48\.00/,
+      },
+    },
+
+    // === Finding 5: Orthogonal direction × basis ('absolute' & 'negative percentage change') ===
+    {
+      label: "F5 EN largest cost increase",
+      locale: "en-US",
+      question: "Which model had the largest cost increase?",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "spend_change",
+        direction: "increase",
+        basis: "monetary",
+        usageMode: "none",
+        ranking: { mode: "increase" },
+        supported: true,
+        topic: "drivers",
+        model: "model-d",
+        rankMode: "increase",
+        textMatch: /model-d.*USD 50\.00/,
+      },
+    },
+    {
+      label: "F5 EN largest absolute cost increase",
+      locale: "en-US",
+      question: "Which model had the largest absolute cost increase?",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "spend_change",
+        direction: "increase",
+        basis: "monetary",
+        usageMode: "none",
+        ranking: { mode: "increase" },
+        supported: true,
+        topic: "drivers",
+        model: "model-d",
+        rankMode: "increase",
+        textMatch: /model-d.*USD 50\.00/,
+      },
+    },
+    {
+      label: "F5 EN +20% on largest absolute cost increase -> model-d USD 60",
+      locale: "en-US",
+      question:
+        "What if we increase usage by 20% for the model with the largest absolute cost increase?",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "usage_scenario",
+        direction: "increase",
+        basis: "monetary",
+        usageMode: "hypothetical",
+        ranking: { mode: "increase" },
+        supported: true,
+        topic: "savings",
+        model: "model-d",
+        chartValues: [50, 60],
+        textMatch: /model-d.*USD 60\.00/,
+      },
+    },
+    {
+      label: "F5 EN largest absolute cost decrease -> model-c",
+      locale: "en-US",
+      question: "Which model had the largest absolute cost decrease?",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "spend_change",
+        direction: "decrease",
+        basis: "monetary",
+        usageMode: "none",
+        ranking: { mode: "decrease" },
+        supported: true,
+        topic: "drivers",
+        model: "model-c",
+        rankMode: "decrease",
+        textMatch: /model-c.*USD 60\.00/,
+      },
+    },
+    {
+      label: "F5 EN largest absolute cost change -> movement model-c",
+      locale: "en-US",
+      question: "Which model had the largest absolute cost change?",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "spend_change",
+        direction: "undirected",
+        basis: "monetary",
+        usageMode: "none",
+        ranking: { mode: "movement" },
+        supported: true,
+        topic: "drivers",
+        model: "model-c",
+        rankMode: "movement",
+        textMatch: /model-c.*−USD 60\.00/,
+      },
+    },
+    {
+      label: "F5 EN largest negative percentage change in spending -> model-c",
+      locale: "en-US",
+      question:
+        "Which model had the largest negative percentage change in spending?",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "spend_change",
+        direction: "decrease",
+        basis: "percentage",
+        usageMode: "none",
+        ranking: { mode: "growth", growthDirection: "decrease" },
+        supported: true,
+        topic: "drivers",
+        model: "model-c",
+        rankMode: "growth",
+        rankDirection: "decrease",
+        textMatch: /model-c.*−60\.00%/,
+      },
+    },
+    {
+      label: "F5 EN largest positive percentage change in spending -> model-a",
+      locale: "en-US",
+      question:
+        "Which model had the largest positive percentage change in spending?",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "spend_change",
+        direction: "increase",
+        basis: "percentage",
+        usageMode: "none",
+        ranking: { mode: "growth", growthDirection: "increase" },
+        supported: true,
+        topic: "drivers",
+        model: "model-a",
+        rankMode: "growth",
+        rankDirection: "increase",
+        textMatch: /model-a.*\+200\.00%/,
+      },
+    },
+    {
+      label:
+        "F5 EN +20% on largest negative percentage change -> model-c USD 48",
+      locale: "en-US",
+      question:
+        "What if we increase usage by 20% for the model with the largest negative percentage change in spending?",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "usage_scenario",
+        direction: "decrease",
+        basis: "percentage",
+        usageMode: "hypothetical",
+        ranking: { mode: "growth", growthDirection: "decrease" },
+        supported: true,
+        topic: "savings",
+        model: "model-c",
+        chartValues: [40, 48],
+        textMatch: /model-c.*USD 48\.00/,
+      },
+    },
+    {
+      label: "F5 ZH 绝对费用增量最大 -> model-d",
+      locale: "zh-CN",
+      question: "哪个模型绝对费用增量最大？",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "spend_change",
+        direction: "increase",
+        basis: "monetary",
+        usageMode: "none",
+        ranking: { mode: "increase" },
+        supported: true,
+        topic: "drivers",
+        model: "model-d",
+        rankMode: "increase",
+        textMatch: /model-d.*USD 50\.00/,
+      },
+    },
+    {
+      label: "F5 ZH 费用绝对增长最多 -> model-d",
+      locale: "zh-CN",
+      question: "哪个模型费用绝对增长最多？",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "spend_change",
+        direction: "increase",
+        basis: "monetary",
+        usageMode: "none",
+        ranking: { mode: "increase" },
+        supported: true,
+        topic: "drivers",
+        model: "model-d",
+        rankMode: "increase",
+        textMatch: /model-d.*USD 50\.00/,
+      },
+    },
+    {
+      label: "F5 ZH 费用负变化率最大 -> model-c",
+      locale: "zh-CN",
+      question: "哪个模型费用负变化率最大？",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "spend_change",
+        direction: "decrease",
+        basis: "percentage",
+        usageMode: "none",
+        ranking: { mode: "growth", growthDirection: "decrease" },
+        supported: true,
+        topic: "drivers",
+        model: "model-c",
+        rankMode: "growth",
+        rankDirection: "decrease",
+        textMatch: /model-c.*−60\.00%/,
+      },
+    },
+    {
+      label: "F5 ZH 费用负增长率最大 -> model-c",
+      locale: "zh-CN",
+      question: "哪个模型费用负增长率最大？",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "spend_change",
+        direction: "decrease",
+        basis: "percentage",
+        usageMode: "none",
+        ranking: { mode: "growth", growthDirection: "decrease" },
+        supported: true,
+        topic: "drivers",
+        model: "model-c",
+        rankMode: "growth",
+        rankDirection: "decrease",
+        textMatch: /model-c.*−60\.00%/,
+      },
+    },
+    {
+      label: "F5 JA 絶対増加額が最大のモデル -> model-d",
+      locale: "ja-JP",
+      question: "絶対増加額が最大のモデルは？",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "spend_change",
+        direction: "increase",
+        basis: "monetary",
+        usageMode: "none",
+        ranking: { mode: "increase" },
+        supported: true,
+        topic: "drivers",
+        model: "model-d",
+        rankMode: "increase",
+        textMatch: /model-d.*USD 50\.00/,
+      },
+    },
+    {
+      label: "F5 JA 費用のマイナスの変化率が最も大きいモデル -> model-c",
+      locale: "ja-JP",
+      question: "費用のマイナスの変化率が最も大きいモデルは？",
+      expected: {
+        routesToCost: true,
+        scope: "ranked_model",
+        measure: "spend_change",
+        direction: "decrease",
+        basis: "percentage",
+        usageMode: "none",
+        ranking: { mode: "growth", growthDirection: "decrease" },
+        supported: true,
+        topic: "drivers",
+        model: "model-c",
+        rankMode: "growth",
+        rankDirection: "decrease",
+        textMatch: /model-c.*−60\.00%/,
+      },
+    },
+  ]
+
+  for (const { label, locale, question, expected } of cases) {
+    const parsed = parseCostIntent(question, { allowModelTokens: true })
+    assert.equal(parsed.routesToCost, expected.routesToCost, label)
+    assert.equal(parsed.scope, expected.scope, label)
+    assert.equal(parsed.measure, expected.measure, label)
+    assert.equal(parsed.direction, expected.direction, label)
+    assert.equal(parsed.basis, expected.basis, label)
+    assert.equal(parsed.usageMode, expected.usageMode, label)
+    assert.deepEqual(parsed.ranking, expected.ranking, label)
+    assert.equal(asksCost(question), expected.routesToCost, label)
+
+    const reply = convs[locale].ask(question)
+    assert.equal(reply.supported, expected.supported, label)
+    if (expected.topic !== undefined)
+      assert.equal(reply.topic, expected.topic, label)
+    if ("model" in expected) assert.equal(reply.model, expected.model, label)
+    if (expected.rankMode !== undefined)
+      assert.equal(reply.rankMode, expected.rankMode, label)
+    if (expected.rankDirection !== undefined)
+      assert.equal(reply.rankDirection, expected.rankDirection, label)
+    if (expected.chartValues !== undefined) {
+      assert.deepEqual(
+        reply.chart?.rows.map((r) => r.value),
+        expected.chartValues,
+        label
+      )
+    }
+    if (expected.textMatch) assert.match(reply.text, expected.textMatch, label)
+    if (expected.textNotMatch)
+      assert.doesNotMatch(reply.text, expected.textNotMatch, label)
+  }
+
+  // Two-turn Finding 3 parity & explicit all-models override after a single-model turn
+  const en = convs["en-US"]
+  const growthTurn = en.ask(
+    "Which model had the highest total spend growth percentage?"
+  )
+  assert.equal(growthTurn.supported, true)
+  assert.equal(growthTurn.model, "model-a")
+  assert.equal(growthTurn.rankMode, "growth")
+  assert.equal(growthTurn.rankDirection, "increase")
+
+  const followSingle = en.ask(
+    "What if we increase its usage by 20%?",
+    growthTurn
+  )
+  assert.equal(followSingle.supported, true)
+  assert.equal(followSingle.model, "model-a")
+  assert.deepEqual(
+    followSingle.chart?.rows.map((r) => r.value),
+    [6, 7.2]
+  )
+
+  const overrideOverall = en.ask(
+    "What if we increase overall usage by 20%?",
+    growthTurn
+  )
+  assert.equal(overrideOverall.supported, true)
+  assert.equal(overrideOverall.model, undefined)
+  assert.deepEqual(
+    overrideOverall.chart?.rows.map((r) => r.value),
+    [266, 319.2]
+  )
+
+  const overrideAll = en.ask(
+    "What if we increase total usage across all models by 20%?",
+    growthTurn
+  )
+  assert.equal(overrideAll.supported, true)
+  assert.equal(overrideAll.model, undefined)
+  assert.deepEqual(
+    overrideAll.chart?.rows.map((r) => r.value),
+    [266, 319.2]
+  )
+
+  const allSpendAfterSingle = en.ask(
+    "How much did we spend on all models?",
+    growthTurn
+  )
+  assert.equal(allSpendAfterSingle.supported, true)
+  assert.equal(allSpendAfterSingle.model, undefined)
+  assert.match(allSpendAfterSingle.text, /USD 266\.00/)
+})
+
+test("round-2 audit regressions (table-driven): hypotheticals with 'change', ZH/JA total usage scope, non-cost controls/pronouns, CJK billing, model-ID masking, and ZH neg/pos %", async () => {
+  const { costCoverage } = usage("1.25", 1)
+  const trace = await analyzeCosts(
+    { kind: "trace", evidence: { coverage: costCoverage, total: "1.25" } },
+    new AbortController().signal,
+    () => assert.fail("trace analysis must stay local")
+  )
+  const sixModels = await customWindow(
+    [
+      { value: "model-a", amount: "2", calls: 2 },
+      { value: "model-b", amount: "80", calls: 8 },
+      { value: "model-c", amount: "100", calls: 10 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ],
+    [
+      { value: "model-a", amount: "6", calls: 6 },
+      { value: "model-b", amount: "100", calls: 10 },
+      { value: "model-c", amount: "40", calls: 4 },
+      { value: "model-d", amount: "50", calls: 5 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ]
+  )
+  const specialModels = await customWindow(
+    [
+      { value: "qwen-max", amount: "5", calls: 1 },
+      { value: "qwen2.5-max", amount: "10", calls: 2 },
+      { value: "3.5-turbo", amount: "15", calls: 3 },
+      { value: "model-growth", amount: "20", calls: 2 },
+      { value: "model-missing", amount: "25", calls: 2 },
+      { value: "model-previous", amount: "10", calls: 1 },
+    ],
+    [
+      { value: "qwen-max", amount: "10", calls: 1 },
+      { value: "qwen2.5-max", amount: "20", calls: 2 },
+      { value: "3.5-turbo", amount: "30", calls: 3 },
+      { value: "model-growth", amount: "40", calls: 4 },
+      { value: "model-missing", amount: "50", calls: 5 },
+      { value: "model-previous", amount: "60", calls: 6 },
+    ]
+  )
+  const traceConvs = {
+    "en-US": await conversation(trace, "en-US"),
+    "zh-CN": await conversation(trace, "zh-CN"),
+    "ja-JP": await conversation(trace, "ja-JP"),
+  }
+  const winConvs = {
+    "en-US": await conversation(sixModels, "en-US"),
+    "zh-CN": await conversation(sixModels, "zh-CN"),
+    "ja-JP": await conversation(sixModels, "ja-JP"),
+  }
+  const specEn = await conversation(specialModels, "en-US")
+
+  // 1. Explicit hypotheticals asking about "cost change" / "actual cost change" still forecast
+  for (const [locale, question, expectedModel, expectedAfter] of [
+    [
+      "en-US",
+      "What if model-c usage increases by 20%? What is the total cost change?",
+      "model-c",
+      48,
+    ],
+    [
+      "en-US",
+      "If we increase model-c usage by 20%, what is the cost change?",
+      "model-c",
+      48,
+    ],
+    [
+      "en-US",
+      "If we increase model-c usage by 20%, what is the cost increase?",
+      "model-c",
+      48,
+    ],
+    [
+      "en-US",
+      "Suppose model-c usage rises by 20%. What is the total cost difference?",
+      "model-c",
+      48,
+    ],
+    [
+      "en-US",
+      "What if we increase usage by 20% for the model with the largest actual cost change?",
+      "model-c",
+      48,
+    ],
+    [
+      "en-US",
+      "What if we increase usage by 20% for the model with the largest observed cost increase?",
+      "model-d",
+      60,
+    ],
+    [
+      "zh-CN",
+      "如果把 model-c 用量提高 20%，实际总费用变化是多少？",
+      "model-c",
+      48,
+    ],
+    [
+      "ja-JP",
+      "もし model-c の利用量を 20% 増やす場合、実際の合計費用の変化は？",
+      "model-c",
+      48,
+    ],
+  ] as const) {
+    const parsed = parseCostIntent(question, { allowModelTokens: true })
+    assert.equal(parsed.usageMode, "hypothetical", question)
+    assert.equal(parsed.measure, "usage_scenario", question)
+    assert.equal(asksCost(question), true, question)
+    const reply = winConvs[locale].ask(question)
+    assert.equal(reply.supported, true, question)
+    assert.equal(reply.topic, "savings", question)
+    assert.equal(reply.model, expectedModel, question)
+    assert.equal(reply.chart?.rows[1].value, expectedAfter, question)
+  }
+
+  // Inverse observed premises (ZH post-percent 了 and JA polite past しました)
+  for (const [locale, question] of [
+    ["zh-CN", "model-c 用量上涨 20% 了，总费用变化是多少？"],
+    [
+      "ja-JP",
+      "model-c の利用量が 20% 増加しました。合計費用はどう変わりましたか？",
+    ],
+  ] as const) {
+    const parsed = parseCostIntent(question, { allowModelTokens: true })
+    assert.equal(parsed.usageMode, "observed_premise", question)
+    assert.equal(parsed.measure, "spend_change", question)
+    assert.equal(parsed.scope, "named_model", question)
+    const reply = winConvs[locale].ask(question)
+    assert.equal(reply.supported, true, question)
+    assert.equal(reply.topic, "change", question)
+    assert.equal(reply.model, "model-c", question)
+    assert.deepEqual(
+      reply.chart?.rows.map((r) => r.value),
+      [100, 40],
+      question
+    )
+    assert.doesNotMatch(reply.text, /USD 48\.00/, question)
+  }
+
+  // 2. ZH/JA 总用量 / 総利用量 preserve all_models scope (no previous-model inheritance)
+  //    and 整体用量 / 全体の利用量 + named model fail closed as ambiguous
+  const prevModelA = winConvs["en-US"].ask("How much did model-a cost?")
+  for (const [locale, question] of [
+    ["zh-CN", "把总用量提高 20% 会花多少钱？"],
+    ["zh-CN", "如果把总用量提高 20%，费用是多少？"],
+    ["ja-JP", "総利用量を 20% 増やすと費用はいくら？"],
+  ] as const) {
+    const parsed = parseCostIntent(question, { allowModelTokens: true })
+    assert.equal(parsed.scope, "all_models", question)
+    assert.equal(parsed.overallScope, true, question)
+    const reply = winConvs[locale].ask(question, prevModelA)
+    assert.equal(reply.supported, true, question)
+    assert.equal(reply.model, undefined, question)
+    assert.deepEqual(
+      reply.chart?.rows.map((r) => r.value),
+      [266, 319.2],
+      question
+    )
+  }
+  for (const [locale, question] of [
+    ["zh-CN", "把整体用量提高 20%，针对 model-a"],
+    ["ja-JP", "全体の利用量を 20% 増やすと model-a の費用はいくら？"],
+  ] as const) {
+    const parsed = parseCostIntent(question, { allowModelTokens: true })
+    assert.equal(parsed.scope, "ambiguous", question)
+    const reply = winConvs[locale].ask(question)
+    assert.equal(reply.supported, false, question)
+  }
+
+  // 3a. Non-cost pronoun/operational/idiom controls stay out in BOTH Q&A and Cost
+  for (const question of [
+    "What did it return?",
+    "Did it succeed?",
+    "How much memory did it use?",
+    "How much was it?",
+    "Why did the billing error happen?",
+    "Why did the charge fail?",
+    "Did the charge succeed?",
+    "Is the phone charged?",
+    "What is the bill of materials?",
+    "課金APIが失敗した",
+  ]) {
+    assert.equal(asksCost(question), false, `asksCost false: ${question}`)
+    assert.equal(
+      traceConvs["en-US"].ask(question).supported,
+      false,
+      `trace unsupported: ${question}`
+    )
+    assert.equal(
+      winConvs["en-US"].ask(question).supported,
+      false,
+      `window unsupported: ${question}`
+    )
+    assert.equal(
+      winConvs["en-US"].ask(question, prevModelA).supported,
+      false,
+      `window with previous unsupported: ${question}`
+    )
+  }
+
+  // 3b. Active & passive CJK billing asks route locally with debit distinction
+  for (const [locale, question] of [
+    ["zh-CN", "一共被收了多少？"],
+    ["zh-CN", "被收了多少？"],
+    ["zh-CN", "他们收了我们多少钱？"],
+    ["ja-JP", "請求はいくらですか？"],
+    ["ja-JP", "いくら課金されましたか？"],
+    ["ja-JP", "どのくらい支払いましたか？"],
+  ] as const) {
+    const parsed = parseCostIntent(question, { allowModelTokens: true })
+    assert.equal(parsed.routesToCost, true, question)
+    assert.equal(parsed.asksBillingCharge, true, question)
+    assert.equal(asksCost(question), true, question)
+    const conv = traceConvs[locale]
+    const reply = conv.ask(question)
+    assert.equal(reply.supported, true, question)
+    assert.equal(reply.topic, "total", question)
+    assert.match(reply.text, /USD 1\.25/, question)
+    assert.ok(
+      reply.text.includes(conv.prompt.payment),
+      `debit note missing for ${question}: ${reply.text}`
+    )
+  }
+
+  // 4. Uppercase, digit-leading, and keyword-bearing model IDs resolve cleanly
+  for (const [question, expectedModel, expectedAfter] of [
+    ["What if we increase QWEN-MAX usage by 20%?", "qwen-max", 12],
+    ["What if we increase QWEN2.5-MAX usage by 20%?", "qwen2.5-max", 24],
+    ["What if we increase 3.5-turbo usage by 20%?", "3.5-turbo", 36],
+  ] as const) {
+    assert.equal(asksCost(question), true, question)
+    const reply = specEn.ask(question)
+    assert.equal(reply.supported, true, question)
+    assert.equal(reply.topic, "savings", question)
+    assert.equal(reply.model, expectedModel, question)
+    assert.equal(reply.chart?.rows[1].value, expectedAfter, question)
+  }
+  for (const [question, expectedModel, expectedAmount] of [
+    ["How much did model-growth cost?", "model-growth", /USD 40\.00/],
+    ["How much did model-missing cost?", "model-missing", /USD 50\.00/],
+    ["How much did model-previous cost?", "model-previous", /USD 60\.00/],
+  ] as const) {
+    const reply = specEn.ask(question)
+    assert.equal(reply.supported, true, question)
+    assert.equal(reply.topic, "total", question)
+    assert.equal(reply.model, expectedModel, question)
+    assert.equal(reply.period, "current", question)
+    assert.match(reply.text, expectedAmount, question)
+  }
+
+  // 5. ZH 负百分比变化 / 正百分比变化 keep direction orthogonal from percentage basis
+  for (const [question, expectedDir, expectedGrowthDir, expectedModel] of [
+    ["哪个模型花费的负百分比变化最大？", "decrease", "decrease", "model-c"],
+    ["哪个模型花费的正百分比变化最大？", "increase", "increase", "model-a"],
+  ] as const) {
+    const parsed = parseCostIntent(question, { allowModelTokens: true })
+    assert.equal(parsed.routesToCost, true, question)
+    assert.equal(parsed.direction, expectedDir, question)
+    assert.equal(parsed.basis, "percentage", question)
+    assert.deepEqual(
+      parsed.ranking,
+      { mode: "growth", growthDirection: expectedGrowthDir },
+      question
+    )
+    const reply = winConvs["zh-CN"].ask(question)
+    assert.equal(reply.supported, true, question)
+    assert.equal(reply.model, expectedModel, question)
+    assert.equal(reply.rankMode, "growth", question)
+    assert.equal(reply.rankDirection, expectedGrowthDir, question)
   }
 })
