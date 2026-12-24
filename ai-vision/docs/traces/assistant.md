@@ -225,8 +225,9 @@ prompts. No model, remote chart document or additional service is required.
 Select **Range cost** in a supported native list or **Cost** in a trace or
 session that has server pricing evidence. The assistant also recognizes
 direct cost questions in English, Chinese and Japanese and answers them in
-the cost view. Direct billing questions use the same
+the cost view. Direct billing questions and usage scenarios use the same
 [pricing intent check](../../vfe/src/components/traces/assistant/costIntent.ts)
+and shared [local cost parser](../../vfe/src/components/traces/assistant/costParser.ts)
 even with a model selected and an excerpt checked.
 Asking “How much did it cost?” after a model ranking in the
 range view carries that model into the pricing query. The assistant does
@@ -261,26 +262,36 @@ signed deltas and growth rates via
 [CostComparisonChart](../../vfe/src/components/traces/assistant/CostComparisonChart.tsx).
 Models with a zero previous baseline are excluded from growth-rate ranking with
 an explicit explanation while still ranking normally by increase and absolute
-movement. When current pricing is partial, the default model list prioritizes
-missing charges, then shows at most five models. The shared
+movement; empty directional growth results distinguish no matching comparable
+models from an all-zero-baseline window. When current pricing is partial, the
+default model list prioritizes missing charges, then shows at most five models.
+An absent model in a period with incomplete pricing never inherits period-wide
+subtotals or coverage under the absent model's name. The shared
 [cost summary](../../vfe/src/features/model-pricing/CostSummary.tsx) identifies
 reported amounts, estimates, known subtotals and subscription equivalents.
 An unknown charge cannot establish a zero cost.
 
 The [cost conversation](../../vfe/src/components/traces/assistant/costQuestions.ts)
 compares all returned model groups, including those outside the five visible
-rows, and stays in sync with the **Rank by** selector. Ask “Which model
-contributed most to the increase?”, “Which model had the largest absolute
-movement?”, “Which model had the highest spend growth rate?”, or follow up
+rows, and stays in sync with the **Rank by** selector and requested growth
+direction. Ask “Which model
+contributed most to the increase?”, “Which model had the largest spending
+change?”, “Which model had the highest spend growth rate?”, or follow up
 with “What about by growth rate?”, “What did it cost last period?” or “What if
-we reduce its current usage by 20%?”. For an observed change such as “Why did
-total cost drop by 10%?”, the answer gives the measured difference and
-percentage when available. It does not assume the stated drop or infer its
-cause. Explicit usage scenarios scale a complete observed baseline assuming
-unchanged rates and usage mix, keep observed spend separate from estimates,
-and distinguish three forms: **reduce by `P%`** (`0–100%`), **reduce to
-`P%`** of baseline (`0–100%`), and **increase by `P%`** (`0–1000%`, allowing
-`>100%`). A complete zero observed baseline stays at zero with an explicit
+we reduce its current usage by 20%?”. Undirected change rankings select
+**Absolute movement** (`|current - previous|`, retaining the sign). Combined
+ranking and usage-scenario questions resolve the requested ranking criterion
+before applying the usage multiplier and ask for clarification on ties or
+ambiguous targets. For an observed change or historical premise check such as
+“Why did total cost drop by 10%?” or “Please check if model-c usage is
+increased by 20%. What was the actual cost change?”, the answer gives the
+measured difference and percentage when available, does not project a
+hypothetical forecast, and notes that stated usage changes cannot be verified
+from cost totals alone. Explicit usage scenarios scale a complete observed
+baseline assuming unchanged rates and usage mix, keep observed spend separate
+from estimates, and distinguish three forms: **reduce by `P%`** (`0–100%`),
+**reduce to `P%`** of baseline (`0–100%`), and **increase by `P%`** (`0–1000%`,
+allowing `>100%`). A complete zero observed baseline stays at zero with an explicit
 explanation distinct from missing pricing. Negative percentages, ranges, price
 changes, ambiguous phrasing such as “if usage is 20%”, and contradictory
 requests such as “save with 20% more usage” fail closed. Missing prices,

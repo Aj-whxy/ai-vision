@@ -4,300 +4,127 @@ import {
 } from "../../../features/model-pricing/currency.ts"
 import { pricingFailureReasons } from "../../../features/model-pricing/presentation.ts"
 import {
-  byModel,
   callWords,
-  modelWords,
   outOfRange,
-  relativeRank,
   resolveModel,
   superlative,
   unsupportedDimension,
   type AggregateReply,
   type CostComparisonChartSpec,
   type CostRankMode,
+  type GrowthDirection,
   type Translate,
 } from "./aggregateTypes.ts"
 import { asksCost, costIntent } from "./costIntent.ts"
 import {
+  comparisonTitleKey,
   costDelta,
   formatGrowthPercent,
   inspectCostEvidence,
   rankModelSpend,
   scaledCosts,
   type CostAnalysis,
-  type GrowthDirection,
   type ModelSpendRow,
 } from "./costAnalysis.ts"
+import {
+  bpsToDecimal,
+  parseCostIntent,
+  type ParsedCostIntent,
+  type RankRequest,
+} from "./costParser.ts"
 import type { Datum } from "./plot.ts"
 
 type Period = CostAnalysis["periods"][number]
 type Model = Period["models"][number]
 type Format = (amount: string) => { amount: string | null; currency: string }
-type ScenarioKind = "reduceBy" | "reduceTo" | "increaseBy"
-type ScenarioPlan = {
-  kind: ScenarioKind
-  bps: number
-  percentText: string
-}
-type RankRequest = {
-  mode: CostRankMode
-  growthDirection?: GrowthDirection
-}
 
-const prior =
-  /上(?:一|个|一个)?(?:期|时段|周期|时间段)|前一时段|前期|前の期間|前回|直前|\b(previous|last|prior|before)\b/i
-const current =
-  /本期|当前|这(?:个|一)?时段|今期|今回|現在|\b(current|now|this)\b/i
-const change =
-  /增长|增[量加幅]|[环相对]比|变[化动]|涨|降[低幅]|比较|对比|比上|比前|相差|多了|差[额异]|変化|増|前期比|比較|差額|変わ|変動|chang|increas|grew|growth|rise|rose|more than|compar|differe|versus|\bvs\b/i
-const increaseWords =
-  /增[长加量幅]|涨|上升|提高|多了|増加|増え|伸び|引き上げ|\b(?:increas\w*|grew|growth|ris(?:e|en|ing)|rose|more|higher|fastest)\b/i
-const down =
-  /降|减少|节约了|少了|削減|減少|下が|decreas|drop|declin|fell|less than|\b(?:cut|reduced)\b/i
-const movementWords =
-  /绝对变[动化]|变[动化](?:最|幅|量|大)|差[额异](?:最|大)|絶対変動|変動(?:が最も|額|幅)|変化(?:が最も|額|幅)|差額が最も|\b(?:absolute\s+(?:movement|change)|(?:largest|biggest|most|greatest|top)\s+(?:cost\s+|spend\s+)?(?:change|movement|swing|shift|difference)|movement|swing|shift)\b/i
-const fastestGrowth =
-  /\b(?:fastest[- ]growing|grew\s+fastest|fastest\s+(?:cost|spend)?\s*growth)\b|增长最快|增速最快|涨得最快|伸び率が最も高い|最も伸びた/i
-const rankCue =
-  /\b(?:rank(?:ed|ing)?|sort(?:ed|ing)?|order(?:ed|ing)?|switch|view)\s+by\b|\b(?:what|how)\s+about\s+by\b|^(?:by|now\s+by)\s+|按.{0,10}(?:排序|排名|排行|看|呢|比较)|换按|改为按|(?:増加率|変化率|増減率|絶対変動|増加額|減少額|現在の費用)(?:順|では|で比較|で並べ替)/i
-const currentSpendWords =
-  /当前(?:费用|花[费销]|支出|成本)|本期(?:费用|花[费销]|支出|成本)|現在の費用|今期の費用|\b(?:current\s+(?:spend|cost)|spend\s+level)\b/i
-const refers =
-  /它|该模型|这个模型|那个模型|其中|该项|これ|それ|そのモデル|\b(it|its|that model|this model|that one)\b/i
-const why =
-  /为什么|为何|原因|なぜ|理由|why|drove|driver|contribut|贡献|拉动|推动/i
-const coverage = /覆盖|已知|计价率|判明|カバー|coverage|known costs/i
-const gaps =
-  /[缺漏]|未知|[没未][^。！？?]{0,16}[价費]|定价|配置|不明|未設定|未計上|unpriced|unknown|un[- ]?priced|missing|no pric|not priced/i
-const scenario =
-  /如果|假[设如]|能省|可[以能]?节省|すると|したら|すれば|場合|もし|節約でき|\b(?:if|could save|would save|(?:could|would|can) we save)\b|^(?:cut|reduce|increase|scale)\b|(?:用量|利用量|使用量)[^。！？?]{0,12}(?:减少|降低|下降|削减|缩减|降[到至]|上涨|增加|增长|提高|削減|減ら|減少|増加|増や|増え|引き上げ)[^。！？?]{0,12}\d|(?:利用|使用)量(?:を|が)?\s*\d+(?:\.\d+)?\s*%\s*(?:に|まで|削減|減ら|減少|増加|増や)/i
-
-function parsePercentBps(raw: string): number | null {
-  const match = raw.match(/^(\d{1,4})(?:\.(\d{1,2}))?$/)
-  if (!match) return null
-  const whole = Number(match[1])
-  const frac = Number((match[2] ?? "").padEnd(2, "0"))
-  return whole * 100 + frac
-}
-
-function bpsToDecimal(bps: number): string {
-  const whole = Math.floor(bps / 10000)
-  const rem = String(bps % 10000)
-    .padStart(4, "0")
-    .replace(/0+$/, "")
-  return rem ? `${whole}.${rem}` : String(whole)
-}
-
-// Parse explicit usage-scaling scenarios only:
-// - reduceBy: 0-100% reduction *by* P% of baseline
-// - reduceTo: 0-100% reduction *to* P% of baseline
-// - increaseBy: 0-1000% increase *by* P% of baseline (allows > 100%)
-// Reject ambiguous statements, negative percentages, ranges, negations,
-// price changes, and contradictory asks (such as "save with more usage").
-function usageScenario(
-  q: string,
-  allowBareFollowUp: boolean
-): ScenarioPlan | null {
-  if (/(?:^|[^\p{L}\p{N}])[-−]\s*\d/u.test(q)) return null
-  const rateMatch = q.match(/^[^\d%]*(\d+(?:\.\d{1,2})?)\s*%[^\d%]*$/)
-  if (!rateMatch) return null
-  const rateText = rateMatch[1]
-  const bps = parsePercentBps(rateText)
-  if (bps === null) return null
-  const phrase = q.replace(/\d+(?:\.\d{1,2})?\s*%/, "%")
-  if (
-    /\b(?:not|never|without|double|triple|prices?|pricing|rates?|fees?)\b|n['’]t\b|不减少|不降|不增|价格|单价|翻倍|しない|せず|さず|単価|価格/i.test(
-      phrase
-    )
-  )
-    return null
-
-  const percentText = rateText + "%"
-  const asksSavings = /\b(?:save|savings)\b|省多少|节省|节约|節約/i.test(phrase)
-
-  const reduceToEn =
-    /\b(?:cut|reduce|decrease|lower|scale(?:\s+down)?|bring(?:\s+down)?)\s+(?:(?:its|our|current|overall|total|that|this|model|(?:model)?['’]s)\s+){0,3}usage\s+(?:down\s+)?to\s+%(?:\s+of\s+(?:its\s+|our\s+|the\s+)?(?:baseline|current(?:\s+usage)?))?|\busage\s+(?:drops?|decreases?|falls?|is\s+reduced|is\s+cut|goes\s+down)\s+to\s+%/i
-  const reduceToZh =
-    /(?:(?:把|将)?(?:它的?|当前|整体|总)?用量|用量)\s*(?:减少|降低|下降|削减|缩减|降|减)(?:到|至)(?:原(?:来|有)?的?|基线的?)?\s*%/
-  const reduceToJa =
-    /(?:利用|使用)量(?:を|が)?\s*(?:ベースラインの\s*)?%\s*(?:に|まで)\s*(?:削減|減ら|減少|下げ|落と|抑え)/
-  const reduceToFollowUp =
-    /^(?:what\s+about\s+|how\s+about\s+|and\s+)?(?:reduc(?:e|ing)|cut(?:ting)?|down)\s+to\s+%|^(?:那|如果|换成)?(?:减少|降低|降|减)(?:到|至)\s*%|^(?:では|じゃあ|もし)?\s*%\s*(?:に|まで)\s*(?:削減|減ら|下げ)/i
-  if (
-    reduceToEn.test(phrase) ||
-    reduceToZh.test(phrase) ||
-    reduceToJa.test(phrase) ||
-    (allowBareFollowUp && reduceToFollowUp.test(phrase.trim()))
-  ) {
-    return bps <= 10000 ? { kind: "reduceTo", bps, percentText } : null
-  }
-
-  const increaseEn =
-    /\bwith\s+%\s+more\s+usage[?.!？]?\s*$|\b(?:increase|raise|grow|scale\s+up|add)\s+(?:(?:its|our|current|overall|total|that|this|model|(?:model)?['’]s)\s+){0,3}usage\s+(?:by\s+)?%|\busage\s+(?:increases?|rises?|grows?|goes\s+up|is\s+increased)\s+(?:by\s+)?%|\buse\s+%\s+more\b/i
-  const increaseZh =
-    /用量\s*(?:上涨|增加|增长|提高|上升|多用)了?\s*%|(?:增加|提高|多用)它?\s*%\s*的?用量/
-  const increaseJa =
-    /(?:利用|使用)量(?:を|が)?\s*%\s*(?:増加|増や|増え|引き上げ|上昇)/
-  const increaseFollowUp =
-    /^(?:what\s+about\s+|how\s+about\s+|and\s+)?(?:increas(?:e|ing)|up)\s+by\s+%|^(?:那|如果|换成)?(?:上涨|增加|增长|提高)\s*%|^(?:では|じゃあ|もし)?\s*%\s*(?:増加|増や|増え)/i
-  if (
-    increaseEn.test(phrase) ||
-    increaseZh.test(phrase) ||
-    increaseJa.test(phrase) ||
-    (allowBareFollowUp && increaseFollowUp.test(phrase.trim()))
-  ) {
-    if (asksSavings) return null
-    return bps <= 100000 ? { kind: "increaseBy", bps, percentText } : null
-  }
-
-  if (
-    /\b(?:increas\w*|more|ris(?:e|es|en|ing)|rose|grow\w*|grew)\b|上涨|增加|增长|提高|増加|増や|増え/i.test(
-      phrase
-    )
-  )
-    return null
-
-  // End at "less usage" so "less usage fees" cannot imply a volume cut.
-  const reduceByEn =
-    /\bwith\s+%\s+less\s+usage[?.!？]?\s*$|\b(?:cut|reduce|decrease|lower)\s+(?:(?:its|our|current|overall|total|that|this|model|(?:model)?['’]s)\s+){0,3}usage\s+(?:by\s+)?%|\busage\s+(?:drops?|decreases?|falls?|is\s+reduced|is\s+cut)\s+(?:by\s+)?%|\buse\s+%\s+less\b/i
-  const reduceByZh =
-    /用量\s*(?:减少|降低|下降|削减|缩减)了?\s*%|(?:减少|降低|削减|缩减)它?\s*%\s*的?用量/
-  const reduceByJa = /(?:利用|使用)量(?:を|が)?\s*%\s*(?:削減|減ら|減少)/
-  const reduceByFollowUp =
-    /^(?:what\s+about\s+|how\s+about\s+|and\s+)?(?:reduc(?:e|ing)|cut(?:ting)?|down)\s+by\s+%|^(?:那|如果|换成)?(?:减少|降低|削减|缩减)\s*%|^(?:では|じゃあ|もし)?\s*%\s*(?:削減|減ら|減少)/i
-  if (
-    reduceByEn.test(phrase) ||
-    reduceByZh.test(phrase) ||
-    reduceByJa.test(phrase) ||
-    (allowBareFollowUp && reduceByFollowUp.test(phrase.trim()))
-  ) {
-    return bps <= 10000 ? { kind: "reduceBy", bps, percentText } : null
-  }
-
-  return null
-}
-
-function explicitModeSwitch(q: string): RankRequest | null {
-  if (!rankCue.test(q)) return null
-  if (relativeRank.test(q) || fastestGrowth.test(q)) {
-    if (
-      down.test(q) &&
-      !increaseWords.test(q) &&
-      !/变[化动]率|変化率|増減率|percent(?:age)?\s+change|rate\s+of\s+change/i.test(
-        q
-      )
-    )
-      return { mode: "growth", growthDirection: "decrease" }
-    if (
-      /变[化动]率|変化率|増減率|\b(?:percent(?:age)?|relative)\s+change\b|\brate\s+of\s+change\b/i.test(
-        q
-      )
-    )
-      return { mode: "growth", growthDirection: "absolute" }
-    return { mode: "growth", growthDirection: "signed" }
-  }
-  if (
-    movementWords.test(q) ||
-    /绝对|絶対|变[化动]|変化|変動|差[额异]|差額|\b(?:change|movement)\b/i.test(
-      q
-    )
-  )
-    return { mode: "movement" }
-  if (down.test(q) && !increaseWords.test(q)) return { mode: "decrease" }
-  if (increaseWords.test(q) || /增量|増加額/i.test(q))
-    return { mode: "increase" }
-  if (currentSpendWords.test(q)) return { mode: "current" }
-  return null
-}
-
-function rankingFromQuestion(
-  q: string,
-  result: CostAnalysis,
-  modeSwitch: RankRequest | null
+function resolveDriverRanking(
+  parsed: ParsedCostIntent,
+  result: CostAnalysis
 ): RankRequest {
-  if (modeSwitch) return modeSwitch
-  if (relativeRank.test(q) || fastestGrowth.test(q)) {
-    if (
-      down.test(q) &&
-      !increaseWords.test(q) &&
-      !/变[化动]率|変化率|増減率|\b(?:percent(?:age)?|relative)\s+change\b|\brate\s+of\s+change\b/i.test(
-        q
-      )
-    )
-      return { mode: "growth", growthDirection: "decrease" }
-    if (
-      /变[化动]率|変化率|増減率|\b(?:percent(?:age)?|relative)\s+change\b|\brate\s+of\s+change\b/i.test(
-        q
-      )
-    )
-      return { mode: "growth", growthDirection: "absolute" }
-    if (
-      /\b(?:rank\w*|sort\w*|compare|order\w*)\b|排序|排名|排行|比較|並べ替/i.test(
-        q
-      ) &&
-      !superlative.test(q) &&
-      !fastestGrowth.test(q)
-    )
-      return { mode: "growth", growthDirection: "signed" }
-    return { mode: "growth", growthDirection: "increase" }
-  }
-  if (movementWords.test(q)) return { mode: "movement" }
-  if (down.test(q) && !increaseWords.test(q)) return { mode: "decrease" }
-  if (!increaseWords.test(q) && !change.test(q) && result.delta?.sign === "−")
+  if (parsed.modeSwitch) return parsed.modeSwitch
+  if (parsed.ranking && parsed.ranking.mode !== "current") return parsed.ranking
+  if (!parsed.asksChange && result.delta?.sign === "−") {
     return { mode: "decrease" }
+  }
   return { mode: "increase" }
+}
+
+function samePrimaryMetric(
+  mode: CostRankMode,
+  growthDirection: GrowthDirection | undefined,
+  a: ModelSpendRow,
+  b: ModelSpendRow
+): boolean {
+  if (mode === "current") {
+    const { left, right } = scaledCosts(a.afterAmount, b.afterAmount)
+    return left === right
+  }
+  if (mode === "increase" || mode === "decrease" || mode === "movement") {
+    const { left, right } = scaledCosts(a.deltaAmount, b.deltaAmount)
+    return left === right
+  }
+  const sa = scaledCosts(a.beforeAmount, a.afterAmount)
+  const sb = scaledCosts(b.beforeAmount, b.afterAmount)
+  if (sa.left === 0n || sb.left === 0n) return false
+  const diffA = sa.right - sa.left
+  const diffB = sb.right - sb.left
+  if (growthDirection === "decrease" || growthDirection === "absolute") {
+    const absA = diffA < 0n ? -diffA : diffA
+    const absB = diffB < 0n ? -diffB : diffB
+    return absA * sb.left === absB * sa.left
+  }
+  return diffA * sb.left === diffB * sa.left
 }
 
 function intent(
   q: string,
+  parsed: ParsedCostIntent,
   cost: ReturnType<typeof costIntent>,
-  ranked: boolean,
-  modeSwitch: RankRequest | null,
   previous?: AggregateReply
 ) {
-  if (
-    scenario.test(q) ||
-    (previous?.topic === "savings" && usageScenario(q, true))
-  )
-    return "savings"
-  if (/(?:降|减[少低]?)(?:至|到)\s*\d+(?:\.\d+)?\s*%/.test(q))
-    return "unsupported"
-  if (gaps.test(q)) return "gaps"
-  if (coverage.test(q)) return "coverage"
-  if (modeSwitch) return modeSwitch.mode === "current" ? "rank" : "drivers"
+  if (parsed.usageClause.kind === "hypothetical") return "savings"
+  if (parsed.gaps) return "gaps"
+  if (parsed.coverage) return "coverage"
+  if (parsed.modeSwitch)
+    return parsed.modeSwitch.mode === "current" ? "rank" : "drivers"
   const spend = cost === "cost" || /how much/i.test(q)
   const allCalls =
     /(?:模型|所有|全部)调用|モデル呼び出し|\b(?:all|model) calls\b/i.test(q)
+  const allowsHistoricalUsage =
+    parsed.usageClause.kind === "historical_premise" &&
+    spend &&
+    parsed.asksChange
   if (
-    (callWords.test(q) && (!allCalls || ranked || !spend)) ||
-    /用量|利用量|使用量|\b(?:usage|tokens?)\b/i.test(q) ||
-    (ranked &&
+    (callWords.test(q) && (!allCalls || parsed.rankedTarget || !spend)) ||
+    /\btokens?\b/i.test(q) ||
+    (parsed.mentionsUsage && !allowsHistoricalUsage) ||
+    (q.includes("%") && !spend && !parsed.rankedTarget) ||
+    (parsed.rankedTarget &&
       !spend &&
-      !why.test(q) &&
-      !change.test(q) &&
-      !fastestGrowth.test(q))
+      !parsed.asksWhy &&
+      !parsed.asksChange &&
+      !parsed.hasFastestGrowth)
   )
     return "unsupported"
-  // A percentage in a historical question is a premise to check against
-  // the measured totals, never a requested reduction.
-  if (q.includes("%") && !ranked && (change.test(q) || down.test(q)))
-    return "change"
-  if (why.test(q) && !change.test(q) && previous?.topic === "gaps")
-    return "gaps"
-  if (why.test(q)) return "drivers"
+  // A percentage or usage premise in a historical question checks against the
+  // measured totals rather than producing a forecast.
   if (
-    change.test(q) ||
-    down.test(q) ||
-    movementWords.test(q) ||
-    fastestGrowth.test(q) ||
-    relativeRank.test(q)
+    (q.includes("%") || parsed.usageClause.kind === "historical_premise") &&
+    !parsed.rankedTarget &&
+    parsed.asksChange
   )
-    return ranked ? "drivers" : "change"
-  if (ranked) return "rank"
+    return "change"
+  if (parsed.asksWhy && !parsed.asksChange && previous?.topic === "gaps")
+    return "gaps"
+  if (parsed.asksWhy) return "drivers"
+  if (parsed.asksChange || parsed.hasFastestGrowth || parsed.hasRelative)
+    return parsed.rankedTarget ? "drivers" : "change"
+  if (parsed.rankedTarget) return "rank"
   if (spend) return "total"
-  if (prior.test(q) || current.test(q) || refers.test(q)) {
+  if (parsed.priorPeriod || parsed.currentPeriod || parsed.refersPrevious) {
     if (
-      !refers.test(q) &&
+      !parsed.refersPrevious &&
       previous &&
       ["coverage", "gaps", "rank"].includes(previous.topic)
     )
@@ -350,19 +177,18 @@ export function answerCost(
   })
   const { periods } = result
   const window = result.kind === "window"
-  const modeSwitchEarly = explicitModeSwitch(question)
+  const earlyParsed = parseCostIntent(question, {
+    allowBareScenarioFollowUp: previous?.topic === "savings",
+    allowModelTokens: true,
+  })
   const comparePeriods =
-    change.test(question) ||
-    why.test(question) ||
-    down.test(question) ||
-    movementWords.test(question) ||
-    fastestGrowth.test(question) ||
-    relativeRank.test(question) ||
-    (modeSwitchEarly !== null && modeSwitchEarly.mode !== "current")
+    earlyParsed.asksChange ||
+    earlyParsed.asksWhy ||
+    (earlyParsed.ranking !== null && earlyParsed.ranking.mode !== "current")
   const usePrevious =
-    prior.test(question) ||
-    (!current.test(question) &&
-      refers.test(question) &&
+    earlyParsed.priorPeriod ||
+    (!earlyParsed.currentPeriod &&
+      earlyParsed.refersPrevious &&
       previous?.period === "previous")
   const targets = comparePeriods
     ? periods
@@ -391,11 +217,10 @@ export function answerCost(
       text: tr("payment") + " " + tr("unsupported"),
     }
   }
-  const modeSwitch = explicitModeSwitch(q)
-  const ranked =
-    byModel(q) ||
-    (modelWords.test(q) && fastestGrowth.test(q)) ||
-    modeSwitch !== null
+  const parsed = parseCostIntent(q, {
+    allowBareScenarioFollowUp: previous?.topic === "savings",
+  })
+  const ranked = parsed.rankedTarget
   if (outOfRange(q))
     return window
       ? { ...refuse("unsupported"), text: t("traceAssistant.rangeQA.scope") }
@@ -404,7 +229,7 @@ export function answerCost(
     unsupportedDimension(q) ||
     (result.kind !== "trace" && /轨迹|トレース|\btraces?\b/i.test(q)) ||
     (result.kind !== "session" && /会话|セッション|\bsessions?\b/i.test(q)) ||
-    (superlative.test(q) && !ranked) ||
+    (superlative.test(parsed.targetText) && !ranked) ||
     /当前页|本页|每[次日小时]|按[小时用户]|本ページ|this page|budget|share of|输入|输出|平均|单价|预测|耗时|失败|错误|趋势|エラー|推移|単価|平均|時間別|trend|average|hours?|per (token|user)|by user|latency|error|failed|forecast|input|output/i.test(
       q
     )
@@ -425,34 +250,35 @@ export function answerCost(
       q.trim()
     )
   const topic =
-    intent(q, cost, ranked, modeSwitch, previous) ??
+    intent(q, parsed, cost, previous) ??
     (mentioned && bare ? "total" : "unsupported")
   if (topic === "unsupported" || (topic !== "coverage" && /占比|割合/.test(q)))
     return refuse("unsupported")
   if (
     mentioned === null ||
-    (window && refers.test(q) && !previous?.model && !mentioned)
+    (window && parsed.refersPrevious && !previous?.model && !mentioned)
   )
     return refuse("target")
 
-  const plan =
-    topic === "savings" ? usageScenario(q, previous?.topic === "savings") : null
+  const plan = topic === "savings" ? parsed.usageClause.plan : null
   if (topic === "savings" && !plan) return refuse("reduction")
   const compare = topic === "drivers" || topic === "change"
-  const overall =
-    /全[部体]|合计|总费用|总成本|合計|総費用|overall|total|all models/i.test(q)
+  const overall = parsed.overallScope
   const inherit =
-    refers.test(q) ||
+    parsed.refersPrevious ||
     (!overall &&
       !ranked &&
-      (compare || topic === "savings" || prior.test(q) || current.test(q)))
+      (compare ||
+        topic === "savings" ||
+        parsed.priorPeriod ||
+        parsed.currentPeriod))
   let model = mentioned ?? (inherit ? previous?.model : undefined)
-  if (!window && (compare || prior.test(q) || ranked || model))
+  if (!window && (compare || parsed.priorPeriod || ranked || model))
     return refuse("scope")
   const period =
     !compare &&
-    (prior.test(q) ||
-      (!current.test(q) && inherit && previous?.period === "previous"))
+    (parsed.priorPeriod ||
+      (!parsed.currentPeriod && inherit && previous?.period === "previous"))
       ? "previous"
       : "current"
   const index = period === "previous" ? 0 : periods.length - 1
@@ -599,15 +425,109 @@ export function answerCost(
     )
   }
 
-  if (topic === "savings" && ranked && !model && !overall) {
-    const ranking = rankModelSpend(result, "current", { periodIndex: index })
+  const formatZeroNames = (
+    ranking: Extract<ReturnType<typeof rankModelSpend>, { status: "ready" }>
+  ) =>
+    ranking.zeroBaselineModels
+      .slice(0, 3)
+      .map(
+        (m) =>
+          `${label(m)} (${m.deltaSign}${money(m.deltaAmount, ranking.currency)})`
+      )
+      .join(", ")
+
+  const formatEmptyRankingText = (
+    request: RankRequest,
+    ranking: Extract<ReturnType<typeof rankModelSpend>, { status: "ready" }>,
+    zeroNames: string
+  ) => {
+    if (request.mode === "growth") {
+      if (
+        ranking.eligibleCount === 0 &&
+        ranking.zeroBaselineModels.length > 0
+      ) {
+        return tr("noGrowthBaseline", { models: zeroNames })
+      }
+      const dirKey =
+        request.growthDirection === "decrease"
+          ? "noGrowthDecrease"
+          : request.growthDirection === "absolute"
+            ? "noGrowthAbsolute"
+            : "noGrowthIncrease"
+      return (
+        tr(dirKey) +
+        (ranking.zeroBaselineModels.length > 0
+          ? " " + tr("zeroBaselineExcluded", { models: zeroNames })
+          : "")
+      )
+    }
+    const emptyKey =
+      request.mode === "decrease"
+        ? "noFall"
+        : request.mode === "movement"
+          ? "noMovement"
+          : "noRise"
+    return tr(emptyKey)
+  }
+
+  // Combined ranking + usage scenario: resolve the requested ranking criterion
+  // from the unified parser before applying the usage multiplier.
+  if (topic === "savings" && ranked && !model && !overall && plan) {
+    const targetRanking = parsed.ranking
+    if (!targetRanking || parsed.ambiguousRanking) return refuse("target")
+    const ranking = rankModelSpend(result, targetRanking.mode, {
+      periodIndex: index,
+      growthDirection: targetRanking.growthDirection,
+    })
     if (ranking.status !== "ready") return handleRankingGuardrail(ranking)
+    if (!ranking.rows.length) {
+      const zeroNames = formatZeroNames(ranking)
+      return {
+        ...refuse("target"),
+        text: formatEmptyRankingText(targetRanking, ranking, zeroNames),
+        followUps:
+          targetRanking.mode === "growth"
+            ? [tr("askDrivers"), tr("askByMovement")]
+            : [tr("askRank"), tr("askChange")],
+      }
+    }
     const first = ranking.rows[0]
-    if (
-      !first?.label ||
-      !/最贵|最高|花费最多|最も高|most expensive|highest spend/i.test(q)
+    const tied = ranking.rows.filter((row) =>
+      samePrimaryMetric(
+        targetRanking.mode,
+        targetRanking.growthDirection,
+        first,
+        row
+      )
     )
-      return refuse("target")
+    if (tied.length > 1) {
+      const tiedNamed = tied.filter(
+        (row): row is ModelSpendRow & { label: string } => Boolean(row.label)
+      )
+      const scenarioQuestionFor = (targetModel: string) => {
+        const scopePrefix = period === "previous" ? "previous period " : ""
+        if (plan.kind === "reduceTo")
+          return `What if we reduce ${scopePrefix}${targetModel} usage to ${plan.percentText}?`
+        if (plan.kind === "increaseBy")
+          return `What if we increase ${scopePrefix}${targetModel} usage by ${plan.percentText}?`
+        return `What if we reduce ${scopePrefix}${targetModel} usage by ${plan.percentText}?`
+      }
+      return {
+        topic: "unsupported",
+        supported: false,
+        text: tr("tiedTarget", {
+          models: tied
+            .slice(0, 5)
+            .map((r) => label(r))
+            .join(", "),
+        }),
+        choices: tiedNamed.slice(0, 5).map((r) => ({
+          label: r.label,
+          question: scenarioQuestionFor(r.label),
+        })),
+      }
+    }
+    if (!first.label) return refuse("target")
     model = first.label
   }
 
@@ -626,41 +546,54 @@ export function answerCost(
   // mismatches, and incomplete pricing in *either* period are caught cleanly,
   // and models present only in the previous period still appear in decreases.
   if (topic === "drivers" && !model) {
-    const request = rankingFromQuestion(q, result, modeSwitch)
+    if (parsed.ambiguousRanking) {
+      const rankChoice = (mode: CostRankMode, prompt: string) => ({
+        label: t("traceAssistant.cost.rankModes." + mode),
+        question: prompt,
+        reset: true,
+      })
+      return {
+        topic: "unsupported",
+        supported: false,
+        text: tr("ambiguousRank"),
+        choices: parsed.hasCurrentSpend
+          ? [
+              rankChoice("current", "Rank by current spend"),
+              ...(parsed.hasRelative
+                ? [rankChoice("growth", "Rank by growth rate")]
+                : [
+                    rankChoice("increase", "Rank by increase"),
+                    rankChoice("decrease", "Rank by decrease"),
+                    rankChoice("movement", "Rank by absolute movement"),
+                  ]),
+            ]
+          : [
+              rankChoice("increase", "Rank by increase"),
+              rankChoice("decrease", "Rank by decrease"),
+              rankChoice("movement", "Rank by absolute movement"),
+            ],
+      }
+    }
+    const request = resolveDriverRanking(parsed, result)
     const ranking = rankModelSpend(result, request.mode, {
       growthDirection: request.growthDirection,
     })
     if (ranking.status !== "ready") return handleRankingGuardrail(ranking)
     reply.rankMode = request.mode
+    reply.rankDirection =
+      request.mode === "growth"
+        ? (request.growthDirection ?? "signed")
+        : undefined
     const top = ranking.rows.slice(0, 5)
-    const zeroNames = ranking.zeroBaselineModels
-      .slice(0, 3)
-      .map(
-        (m) =>
-          `${label(m)} (${m.deltaSign}${money(m.deltaAmount, ranking.currency)})`
-      )
-      .join(", ")
+    const zeroNames = formatZeroNames(ranking)
     if (!top.length) {
-      if (request.mode === "growth" && ranking.zeroBaselineModels.length > 0) {
-        return {
-          ...reply,
-          text: tr("noGrowthBaseline", { models: zeroNames }),
-          followUps: [tr("askDrivers"), tr("askByMovement")],
-        }
-      }
-      const emptyKey =
-        request.mode === "decrease" ||
-        (request.mode === "growth" && request.growthDirection === "decrease")
-          ? "noFall"
-          : request.mode === "movement" ||
-              (request.mode === "growth" &&
-                request.growthDirection === "absolute")
-            ? "noMovement"
-            : "noRise"
       return {
         ...reply,
-        text: tr(emptyKey),
-        followUps: [tr("askRank"), tr("askChange")],
+        text: formatEmptyRankingText(request, ranking, zeroNames),
+        followUps:
+          request.mode === "growth"
+            ? [tr("askDrivers"), tr("askByMovement")]
+            : [tr("askRank"), tr("askChange")],
       }
     }
     const first = top[0]
@@ -732,7 +665,13 @@ export function answerCost(
       }
     }
     const comparison: CostComparisonChartSpec = {
-      title: tr("comparisonTitle." + request.mode),
+      title: tr(
+        "comparisonTitle." +
+          comparisonTitleKey(
+            request.mode as Exclude<CostRankMode, "current">,
+            request.growthDirection
+          )
+      ),
       baselineLabel: periodsNames[0],
       currentLabel: periodsNames[1],
       unit: displayCurrency(ranking.currency),
@@ -769,6 +708,7 @@ export function answerCost(
       return { ...refuse("unsupported"), text: t("traceAssistant.cost.empty") }
     const first = top[0]
     reply.rankMode = "current"
+    reply.rankDirection = undefined
     reply.text = tr("rank", {
       scope,
       model: label(first),
@@ -829,16 +769,56 @@ export function answerCost(
     const before = resolveSide(beforeRaw, periods[0])
     const after = resolveSide(afterRaw, periods[1])
     if (!before || !after || before.total === null || after.total === null) {
-      const badIndex = !after || after.total === null ? periods.length - 1 : 0
+      // Prefer reporting the requested model's own incomplete pricing if
+      // present; never pair a period-wide fallback with the absent model label.
+      const beforeIncompleteModel = Boolean(
+        beforeRaw && beforeRaw.total === null
+      )
+      const afterIncompleteModel = Boolean(afterRaw && afterRaw.total === null)
+      const badIndex = afterIncompleteModel
+        ? periods.length - 1
+        : beforeIncompleteModel
+          ? 0
+          : !after || after.total === null
+            ? periods.length - 1
+            : 0
       const badPeriod = periods[badIndex]
-      const badMeasurement =
-        badIndex === 0 ? (beforeRaw ?? badPeriod) : (afterRaw ?? badPeriod)
+      const badRaw = badIndex === 0 ? beforeRaw : afterRaw
+      const badScope = t(
+        "traceAssistant.period." + (badIndex === 0 ? "previous" : "current")
+      )
+      if (model && !badRaw) {
+        if (!badPeriod.coverage.billableCalls) {
+          return {
+            ...refuse("incomplete"),
+            model,
+            text: tr("absentIncomplete", { model, scope: badScope }),
+          }
+        }
+        const periodReply = buildCoverageReply(
+          badPeriod,
+          badIndex,
+          undefined,
+          badScope,
+          badPeriod,
+          true
+        )
+        return {
+          ...periodReply,
+          model,
+          text:
+            tr("absentIncomplete", { model, scope: badScope }) +
+            " " +
+            periodReply.text,
+        }
+      }
+      const badMeasurement = badRaw ?? badPeriod
       if (!badMeasurement.coverage.billableCalls) return refuse("incomplete")
       return buildCoverageReply(
         badPeriod,
         badIndex,
         model,
-        t("traceAssistant.period." + (badIndex === 0 ? "previous" : "current")),
+        badScope,
         badMeasurement,
         true
       )
@@ -876,8 +856,10 @@ export function answerCost(
       (growthPercent
         ? tr("changePct", { percent: growthPercent })
         : tr("noBase"))
-    if (topic === "change" && why.test(q))
+    if (topic === "change" && parsed.asksWhy)
       reply.text += " " + t("traceAssistant.rangeQA.noCause")
+    if (parsed.usageClause.hasUsagePremise)
+      reply.text += " " + tr("usagePremiseUnverified")
     if (topic === "drivers")
       reply.text +=
         " " +

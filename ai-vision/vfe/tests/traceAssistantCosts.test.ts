@@ -2,9 +2,11 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import {
   analyzeCosts,
+  comparisonTitleKey,
   costDelta,
   formatGrowthPercent,
   inspectCostEvidence,
+  noChangeMatchKey,
   rankModelSpend,
   type CostEvidence,
 } from "../src/components/traces/assistant/costAnalysis.ts"
@@ -332,4 +334,154 @@ test("ranking guardrails enforce overlap in previous period, mixed currencies, s
   const prevIncomplete = await analyzeMockupWindow({ previousUnknown: 1 })
   const incRank = rankModelSpend(prevIncomplete, "increase")
   assert.equal(incRank.status, "incomplete")
+})
+
+async function analyzeCustomWindow(
+  previousGroups: { value: string; amount: string; calls: number }[],
+  currentGroups: { value: string; amount: string; calls: number }[]
+) {
+  const range = { from: "1792108800000", to: "1792112400000" }
+  const sum = (rows: { amount: string }[]) =>
+    rows.reduce((acc, row) => acc + Number(row.amount), 0).toString()
+  return analyzeCosts(
+    {
+      kind: "window",
+      range,
+      metrics: {
+        agent_product: "Codex",
+        async load(params) {
+          const isCurrent = params.from === Number(range.from)
+          const rows = isCurrent ? currentGroups : previousGroups
+          const totalCalls = rows.reduce((s, r) => s + r.calls, 0)
+          return {
+            data: {
+              traceCount: rows.length,
+              errorCount: 0,
+              latencyMs: { count: 0, p95: null },
+              meta: {
+                ...params,
+                filters: [],
+                complete: true,
+                timeBoundary: "fromInclusiveToExclusive",
+              },
+              coverage: {
+                billableCalls: totalCalls,
+                knownUsageCalls: totalCalls,
+                knownTokens: totalCalls * 10,
+              },
+              usage: groupUsage(sum(rows), totalCalls),
+              groups: rows.map((row) => ({
+                dimension: "model",
+                value: row.value,
+                callCount: row.calls,
+                usage: groupUsage(row.amount, row.calls),
+              })),
+            } as NativeTraceMetricsResponse,
+          }
+        },
+      },
+    },
+    new AbortController().signal,
+    () => {}
+  )
+}
+
+test("rankModelSpend exposes eligibleCount and direction keys so empty directional results stay distinct from all-zero baselines", async () => {
+  // All 5 comparable models are flat or up, only model-d has zero baseline
+  const noDecreases = await analyzeCustomWindow(
+    [
+      { value: "model-a", amount: "2", calls: 2 },
+      { value: "model-b", amount: "80", calls: 8 },
+      { value: "model-c", amount: "20", calls: 2 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ],
+    [
+      { value: "model-a", amount: "6", calls: 6 },
+      { value: "model-b", amount: "100", calls: 10 },
+      { value: "model-c", amount: "40", calls: 4 },
+      { value: "model-d", amount: "50", calls: 5 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ]
+  )
+  const decRank = rankModelSpend(noDecreases, "growth", {
+    growthDirection: "decrease",
+  })
+  assert.equal(decRank.status, "ready")
+  assert.equal(decRank.growthDirection, "decrease")
+  assert.equal(decRank.eligibleCount, 5)
+  assert.deepEqual(decRank.rows, [])
+  assert.deepEqual(
+    decRank.zeroBaselineModels.map((m) => m.label),
+    ["model-d"]
+  )
+  assert.equal(
+    noChangeMatchKey("growth", decRank.growthDirection, decRank.eligibleCount),
+    "growthDecrease"
+  )
+
+  // Inverse: all 5 comparable models decreased, only model-d has zero baseline
+  const noIncreases = await analyzeCustomWindow(
+    [
+      { value: "model-a", amount: "6", calls: 6 },
+      { value: "model-b", amount: "100", calls: 10 },
+      { value: "model-c", amount: "100", calls: 10 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "20", calls: 2 },
+    ],
+    [
+      { value: "model-a", amount: "2", calls: 2 },
+      { value: "model-b", amount: "80", calls: 8 },
+      { value: "model-c", amount: "40", calls: 4 },
+      { value: "model-d", amount: "50", calls: 5 },
+      { value: "model-s", amount: "50", calls: 5 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ]
+  )
+  const incRank = rankModelSpend(noIncreases, "growth", {
+    growthDirection: "increase",
+  })
+  assert.equal(incRank.status, "ready")
+  assert.equal(incRank.growthDirection, "increase")
+  assert.equal(incRank.eligibleCount, 5)
+  assert.deepEqual(incRank.rows, [])
+  assert.deepEqual(
+    incRank.zeroBaselineModels.map((m) => m.label),
+    ["model-d"]
+  )
+  assert.equal(
+    noChangeMatchKey("growth", incRank.growthDirection, incRank.eligibleCount),
+    "growthIncrease"
+  )
+
+  // Genuinely all zero baselines (empty previous period)
+  const allZero = await analyzeCustomWindow(
+    [],
+    [
+      { value: "model-d", amount: "50", calls: 5 },
+      { value: "model-a", amount: "6", calls: 6 },
+    ]
+  )
+  const zeroRank = rankModelSpend(allZero, "growth", {
+    growthDirection: "decrease",
+  })
+  assert.equal(zeroRank.status, "ready")
+  assert.equal(zeroRank.eligibleCount, 0)
+  assert.deepEqual(zeroRank.rows, [])
+  assert.equal(zeroRank.zeroBaselineModels.length, 2)
+  assert.equal(
+    noChangeMatchKey(
+      "growth",
+      zeroRank.growthDirection,
+      zeroRank.eligibleCount
+    ),
+    "growth"
+  )
+
+  assert.equal(comparisonTitleKey("growth", "signed"), "growth")
+  assert.equal(comparisonTitleKey("growth", "increase"), "growth")
+  assert.equal(comparisonTitleKey("growth", "decrease"), "growthDecrease")
+  assert.equal(comparisonTitleKey("growth", "absolute"), "growthAbsolute")
+  assert.equal(comparisonTitleKey("movement"), "movement")
 })

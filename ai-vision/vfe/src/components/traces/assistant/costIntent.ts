@@ -1,3 +1,5 @@
+import { parseCostIntent } from "./costParser.ts"
+
 // A billing period ("in the last 24 hours") or a billed item ("on input
 // tokens") doesn't say what was spent. Only exempt explicit measurements.
 const englishTokens = "(?:(?:input|output|reasoning) )?tokens?"
@@ -192,18 +194,14 @@ function chineseIntent(question: string): SpendIntent {
   return clauses.some((c) => c.measured) ? "measurement" : "unknown"
 }
 
-const usageScenarioIntent =
-  /(?:(?:\b(?:what if|if we|cut|reduce|decrease|increase)\b.*\busage\b|\busage\b.*\b(?:drops?|falls?|decreases?|rises?|grows?|increases?|reduced|cut)\b).*[%％]|(?:用量|利用量|使用量)[^。！？?]{0,12}(?:减少|降低|下降|削减|缩减|降[到至]|上涨|增加|增长|提高|削減|減ら|減少|増加|増や|増え|引き上げ)[^。！？?]{0,12}[%％]|(?:减少|降低|削减|缩减|增加|提高)[^。！？?]{0,12}[%％][^。！？?]{0,12}(?:用量|利用量|使用量)|(?:利用量|使用量)(?:を|が)?[^。！？?]{0,12}[%％][^。！？?]{0,12}(?:削減|減ら|減少|増加|増や|増え|引き上げ|に削減|に減ら|まで下げ))/i
-
 // Keep pricing questions and any pending excerpt consent on the local path.
 export function costIntent(question: string): SpendIntent {
   const intent = chineseIntent(question)
   if (intent === "payment" || intent === "cost") return intent
-  if (
-    /\bhow much (?:could|would|can) we save\b.*\busage\b/i.test(question) ||
-    usageScenarioIntent.test(question)
-  )
-    return "cost"
+  // Share the unified cost & usage-scenario parser so every scenario and
+  // billing-pay question supported in Cost stays on the local path.
+  const parsed = parseCostIntent(question, { allowModelTokens: true })
+  if (parsed.usageClause.routesToCost || parsed.asksBillingPay) return "cost"
   if (
     /费用|成本|总额|价格|定价|计费|计价|缺价|单价|账单|多少钱|省多少钱|最贵|开销|人民币|(?:美|欧|日)元|[能可]省多少|費用|料金|コスト|課金|いくら|何円|請求額/i.test(
       question

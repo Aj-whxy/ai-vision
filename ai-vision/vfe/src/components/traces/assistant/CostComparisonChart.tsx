@@ -15,35 +15,35 @@ export function CostComparisonChart({
   note,
 }: CostComparisonChartSpec) {
   const { t } = useTranslation()
-  const spec = vizInputSchema.safeParse({
-    chartType: "bar",
-    config: {
-      title,
-      group: true,
-      data: rows.flatMap((row) => {
-        if (
-          !Number.isFinite(row.baselineValue) ||
-          !Number.isFinite(row.currentValue) ||
-          row.baselineValue < 0 ||
-          row.currentValue < 0
-        )
-          return []
-        return [
-          {
-            category: row.label,
-            group: baselineLabel,
-            value: row.baselineValue,
-          },
-          {
-            category: row.label,
-            group: currentLabel,
-            value: row.currentValue,
-          },
-        ]
-      }),
-    },
-  })
-  if (!spec.success || spec.data.chartType !== "bar" || !rows.length) {
+  const validRows = rows.every(
+    (row) =>
+      Number.isFinite(row.baselineValue) &&
+      Number.isFinite(row.currentValue) &&
+      row.baselineValue >= 0 &&
+      row.currentValue >= 0
+  )
+  const spec = validRows
+    ? vizInputSchema.safeParse({
+        chartType: "bar",
+        config: {
+          title,
+          group: true,
+          data: rows.flatMap((row) => [
+            {
+              category: row.label,
+              group: baselineLabel,
+              value: row.baselineValue,
+            },
+            {
+              category: row.label,
+              group: currentLabel,
+              value: row.currentValue,
+            },
+          ]),
+        },
+      })
+    : null
+  if (!spec?.success || spec.data.chartType !== "bar" || !rows.length) {
     return null
   }
 
@@ -123,9 +123,16 @@ export function CostComparisonChart({
                 )}
               </span>
             </div>
-            <dl className="space-y-1">
-              <div className="grid grid-cols-[minmax(0,1fr)_minmax(5.5rem,auto)] items-center gap-x-2">
-                <dt className="sr-only">{baselineLabel}</dt>
+            <div className="space-y-1.5">
+              <div className="space-y-1">
+                <dl className="flex flex-wrap items-baseline justify-between gap-x-2 text-[11px]">
+                  <dt className="min-w-0 text-muted-foreground">
+                    <bdi>{baselineLabel}</bdi>
+                  </dt>
+                  <dd className="ml-auto min-w-0 text-right text-muted-foreground tabular-nums">
+                    {row.baselineDisplay}
+                  </dd>
+                </dl>
                 <svg
                   aria-hidden="true"
                   className="block h-1.5 w-full rounded-full bg-muted"
@@ -137,12 +144,16 @@ export function CostComparisonChart({
                     className="fill-muted-foreground/50"
                   />
                 </svg>
-                <dd className="text-right text-[11px] text-muted-foreground tabular-nums">
-                  {row.baselineDisplay}
-                </dd>
               </div>
-              <div className="grid grid-cols-[minmax(0,1fr)_minmax(5.5rem,auto)] items-center gap-x-2">
-                <dt className="sr-only">{currentLabel}</dt>
+              <div className="space-y-1">
+                <dl className="flex flex-wrap items-baseline justify-between gap-x-2 text-[11px]">
+                  <dt className="min-w-0 text-muted-foreground">
+                    <bdi>{currentLabel}</bdi>
+                  </dt>
+                  <dd className="ml-auto min-w-0 text-right font-medium text-foreground tabular-nums">
+                    {row.currentDisplay}
+                  </dd>
+                </dl>
                 <svg
                   aria-hidden="true"
                   className="block h-1.5 w-full rounded-full bg-muted"
@@ -154,11 +165,8 @@ export function CostComparisonChart({
                     className="fill-chart-1"
                   />
                 </svg>
-                <dd className="text-right text-[11px] font-medium text-foreground tabular-nums">
-                  {row.currentDisplay}
-                </dd>
               </div>
-            </dl>
+            </div>
           </li>
         ))}
       </ol>

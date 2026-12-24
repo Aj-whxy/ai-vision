@@ -15,11 +15,14 @@ import { WindowChart } from "./WindowChart"
 import { AggregateStatus } from "./AggregateStatus"
 import {
   analyzeCosts,
+  comparisonTitleKey,
   inspectCostEvidence,
+  noChangeMatchKey,
   rankModelSpend,
   type CostAnalysis,
   type CostRankMode,
   type CostSource,
+  type GrowthDirection,
 } from "./costAnalysis"
 
 const rankModes: readonly CostRankMode[] = [
@@ -43,11 +46,13 @@ function Results({
   simulated,
   result,
   rankMode,
+  rankDirection,
   onRankModeChange,
   refresh,
 }: Pick<Props, "source" | "spaceId" | "simulated"> & {
   result: CostAnalysis
   rankMode: CostRankMode
+  rankDirection?: GrowthDirection
   onRankModeChange: (mode: CostRankMode) => void
   refresh: () => void
 }) {
@@ -103,13 +108,17 @@ function Results({
   const hasModels = periods.some((p) => p.models.length > 0)
   const showRankSelect = Boolean(range && hasModels)
   const activeMode: CostRankMode = showRankSelect ? rankMode : "current"
+  const activeDirection: GrowthDirection | undefined =
+    activeMode === "growth" ? (rankDirection ?? "signed") : undefined
   const currentRanking = currentPeriod
     ? rankModelSpend(result, "current", { periodIndex: periods.length - 1 })
     : { status: "empty" as const }
   const modeRanking =
     activeMode === "current"
       ? currentRanking
-      : rankModelSpend(result, activeMode)
+      : rankModelSpend(result, activeMode, {
+          growthDirection: activeDirection,
+        })
 
   const modelLabel = (label: string | null) =>
     label ?? t("traceAssistant.window.unknownModel")
@@ -147,7 +156,10 @@ function Results({
     modeRanking.status === "ready" &&
     modeRanking.rows.length > 0
       ? {
-          title: t("traceAssistant.costQA.comparisonTitle." + activeMode),
+          title: t(
+            "traceAssistant.costQA.comparisonTitle." +
+              comparisonTitleKey(activeMode, activeDirection)
+          ),
           baselineLabel: names[0],
           currentLabel: names[1],
           unit:
@@ -428,7 +440,18 @@ function Results({
               data-testid="cost-rank-empty"
               className="space-y-1.5 rounded-lg border bg-muted/15 px-3 py-2.5 text-muted-foreground"
             >
-              <p>{t("traceAssistant.cost.noChangeMatch." + activeMode)}</p>
+              <p>
+                {t(
+                  "traceAssistant.cost.noChangeMatch." +
+                    noChangeMatchKey(
+                      activeMode,
+                      activeDirection,
+                      modeRanking.status === "ready"
+                        ? modeRanking.eligibleCount
+                        : 0
+                    )
+                )}
+              </p>
               {activeMode === "growth" &&
                 modeRanking.status === "ready" &&
                 modeRanking.zeroBaselineModels.length > 0 && (
@@ -484,12 +507,19 @@ export default function CostInsights(props: Props) {
     const latestRankTurn = [...session.turns]
       .reverse()
       .find((turn) => turn.reply.rankMode !== undefined)
-    const activeRankMode: CostRankMode =
+    const useChatRanking = Boolean(
       latestRankTurn && latestRankTurn.id > manualMode.turnId
-        ? latestRankTurn.reply.rankMode!
-        : session.turns.length === 0 && manualMode.turnId > 0
-          ? "current"
-          : manualMode.mode
+    )
+    const activeRankMode: CostRankMode = useChatRanking
+      ? latestRankTurn!.reply.rankMode!
+      : session.turns.length === 0 && manualMode.turnId > 0
+        ? "current"
+        : manualMode.mode
+    const activeRankDirection: GrowthDirection | undefined = useChatRanking
+      ? latestRankTurn!.reply.rankDirection
+      : activeRankMode === "growth"
+        ? "signed"
+        : undefined
     const prompts = !data.range
       ? ["askTotal", "askCoverage"]
       : data.unpriced
@@ -522,6 +552,7 @@ export default function CostInsights(props: Props) {
             {...props}
             result={data}
             rankMode={activeRankMode}
+            rankDirection={activeRankDirection}
             onRankModeChange={(mode) =>
               setManualMode({ mode, turnId: latestTurnId })
             }

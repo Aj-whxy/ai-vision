@@ -5137,7 +5137,10 @@
         "increase": "没有模型的费用高于上个时段。",
         "decrease": "没有模型的费用低于上个时段。",
         "movement": "两个时段之间没有模型的费用发生变化。",
-        "growth": "所有模型在上个时段的基线费用均为零，无法计算增长率。"
+        "growth": "所有模型在上个时段的基线费用均为零，无法计算增长率。",
+        "growthIncrease": "没有可比模型的费用较上个时段出现百分比增长。",
+        "growthDecrease": "没有可比模型的费用较上个时段出现百分比下降。",
+        "growthAbsolute": "两个时段之间没有可比模型的费用出现百分比变化。"
       },
       "unsupported": "当前范围没有可用于费用分析的数据。问题未发送给模型。"
     },
@@ -5244,6 +5247,10 @@
       "scope": "请在轨迹列表中选择时段，再比较费用或按模型查看。",
       "target": "请指定一个此范围内的完整模型 ID。",
       "absent": "{{scope}} 没有该模型的调用。",
+      "absentIncomplete": "{{scope}}没有 {{model}} 的调用；由于{{scope}}全部模型的计价不完整，无法确认其费用变化。",
+      "usagePremiseUnverified": "仅凭费用汇总无法核实所述的用量变化。",
+      "tiedTarget": "有多个模型在该排序中并列第一（{{models}}）。请选择其中一个模型来估算用量情景。",
+      "ambiguousRank": "请指定要比较的排序方式。",
       "total": "{{scope}} · {{name}} {{amount}}",
       "amounts": "总费用",
       "change": "{{name}} · 上一时段 {{before}}，当前 {{after}}，差额 {{delta}}。",
@@ -5261,6 +5268,9 @@
       "noRise": "没有模型的费用高于上期。",
       "noFall": "没有模型的费用低于上期。",
       "noMovement": "两个时段之间没有模型的费用发生变化。",
+      "noGrowthIncrease": "没有可比模型的费用较上期出现百分比增长。",
+      "noGrowthDecrease": "没有可比模型的费用较上期出现百分比下降。",
+      "noGrowthAbsolute": "两个时段之间没有可比模型的费用出现百分比变化。",
       "noGrowthBaseline": "无法计算增长率，因为相关模型在上个时段的基线费用均为零：{{models}}。可改按增量或绝对变动排序。",
       "zeroBaselineShort": "该模型上期基线为零，无法计算增长率。",
       "zeroBaselineExcluded": "未计入增长率排行（上期基线为零）：{{models}}。",
@@ -5269,7 +5279,9 @@
         "increase": "模型费用 · 增量排行",
         "decrease": "模型费用 · 减少排行",
         "movement": "模型费用 · 绝对变动",
-        "growth": "模型费用 · 增长率"
+        "growth": "模型费用 · 增长率",
+        "growthDecrease": "模型费用 · 降幅排行",
+        "growthAbsolute": "模型费用 · 变化率排行"
       },
       "calls": "对应调用次数从 {{before}} 变为 {{after}}。仅凭汇总数据无法确定原因。",
       "incomplete": "没有完整、可比较的费用，无法计算所问金额。",

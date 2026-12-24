@@ -1,10 +1,10 @@
 import { z } from "zod"
 import type { CostCoverage } from "@/features/model-pricing/types"
 import type { NativeTraceMetricsResponse } from "@/components/traces-otel/api"
-import type { CostRankMode } from "./aggregateTypes.ts"
+import type { CostRankMode, GrowthDirection } from "./aggregateTypes.ts"
 import { loadWindowPair, type WindowMetrics } from "./windowAnalysis.ts"
 
-export type { CostRankMode }
+export type { CostRankMode, GrowthDirection }
 
 // Only use server-issued amounts. No browser token pricing, addition of
 // nested spans, or use of a subscription equivalent as a monetary total.
@@ -259,8 +259,6 @@ export async function analyzeCosts(
 }
 export type CostAnalysis = Awaited<ReturnType<typeof analyzeCosts>>
 
-export type GrowthDirection = "signed" | "increase" | "decrease" | "absolute"
-
 export type CostEvidenceCheck =
   | { status: "ready"; currency: string }
   | { status: "empty" }
@@ -284,11 +282,52 @@ export type ModelSpendRanking =
   | {
       status: "ready"
       mode: CostRankMode
+      growthDirection?: GrowthDirection
       currency: string
       rows: ModelSpendRow[]
       zeroBaselineModels: ModelSpendRow[]
+      /** Comparable models before direction filtering (non-zero baseline count for growth mode). */
+      eligibleCount: number
     }
   | Exclude<CostEvidenceCheck, { status: "ready" }>
+
+export function comparisonTitleKey(
+  mode: Exclude<CostRankMode, "current">,
+  growthDirection?: GrowthDirection
+):
+  | "increase"
+  | "decrease"
+  | "movement"
+  | "growth"
+  | "growthDecrease"
+  | "growthAbsolute" {
+  if (mode === "growth") {
+    if (growthDirection === "decrease") return "growthDecrease"
+    if (growthDirection === "absolute") return "growthAbsolute"
+  }
+  return mode
+}
+
+export function noChangeMatchKey(
+  mode: Exclude<CostRankMode, "current">,
+  growthDirection: GrowthDirection | undefined,
+  eligibleCount: number
+):
+  | "increase"
+  | "decrease"
+  | "movement"
+  | "growth"
+  | "growthIncrease"
+  | "growthDecrease"
+  | "growthAbsolute" {
+  if (mode === "growth") {
+    if (eligibleCount === 0) return "growth"
+    if (growthDirection === "decrease") return "growthDecrease"
+    if (growthDirection === "absolute") return "growthAbsolute"
+    return "growthIncrease"
+  }
+  return mode
+}
 
 export function inspectCostEvidence(
   periods: CostAnalysis["periods"],
@@ -392,6 +431,7 @@ export function rankModelSpend(
       currency: check.currency,
       rows,
       zeroBaselineModels: [],
+      eligibleCount: rows.length,
     }
   }
 
@@ -470,6 +510,7 @@ export function rankModelSpend(
       currency: check.currency,
       rows,
       zeroBaselineModels: [],
+      eligibleCount: entries.length,
     }
   }
   if (mode === "decrease") {
@@ -483,6 +524,7 @@ export function rankModelSpend(
       currency: check.currency,
       rows,
       zeroBaselineModels: [],
+      eligibleCount: entries.length,
     }
   }
   if (mode === "movement") {
@@ -496,6 +538,7 @@ export function rankModelSpend(
       currency: check.currency,
       rows,
       zeroBaselineModels: [],
+      eligibleCount: entries.length,
     }
   }
 
@@ -536,8 +579,10 @@ export function rankModelSpend(
   return {
     status: "ready",
     mode,
+    growthDirection: direction,
     currency: check.currency,
     rows: selected.map((e) => e.row),
     zeroBaselineModels,
+    eligibleCount: eligible.length,
   }
 }

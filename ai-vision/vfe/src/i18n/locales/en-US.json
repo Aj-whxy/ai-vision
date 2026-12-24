@@ -5150,7 +5150,10 @@
         "increase": "No model cost more than in the previous period.",
         "decrease": "No model cost less than in the previous period.",
         "movement": "No model spend changed between the two periods.",
-        "growth": "Growth rate is unavailable because every model had a zero previous baseline."
+        "growth": "Growth rate is unavailable because every model had a zero previous baseline.",
+        "growthIncrease": "No comparable model had a percentage spend increase compared with the previous period.",
+        "growthDecrease": "No comparable model had a percentage spend decrease compared with the previous period.",
+        "growthAbsolute": "No comparable model had a percentage spend change between the two periods."
       },
       "unsupported": "No cost data is available for this scope. No question was sent to the model."
     },
@@ -5257,6 +5260,10 @@
       "scope": "Select a time range in the trace list to compare periods or see costs by model.",
       "target": "Specify the full ID of one model in this scope.",
       "absent": "No calls for this model in {{scope}}.",
+      "absentIncomplete": "No calls for {{model}} in {{scope}}, and its spend change cannot be confirmed because {{scope}} has incomplete pricing across all models.",
+      "usagePremiseUnverified": "The stated usage change cannot be verified from cost totals alone.",
+      "tiedTarget": "Multiple models are tied for that ranking ({{models}}). Choose one model to estimate the usage scenario.",
+      "ambiguousRank": "Specify which ranking criterion you want to compare.",
       "total": "{{scope}} · {{name}} was {{amount}}.",
       "amounts": "Total spend",
       "change": "{{name}} went from {{before}} to {{after}}, a change of {{delta}}.",
@@ -5274,6 +5281,9 @@
       "noRise": "No model cost more than in the previous period.",
       "noFall": "No model cost less than in the previous period.",
       "noMovement": "No model spend changed between the two periods.",
+      "noGrowthIncrease": "No comparable model had a percentage spend increase compared with the previous period.",
+      "noGrowthDecrease": "No comparable model had a percentage spend decrease compared with the previous period.",
+      "noGrowthAbsolute": "No comparable model had a percentage spend change between the two periods.",
       "noGrowthBaseline": "Growth rate is unavailable because every model had a zero previous baseline: {{models}}. Rank by increase or absolute movement instead.",
       "zeroBaselineShort": "Growth rate is unavailable because its previous baseline was zero.",
       "zeroBaselineExcluded": "Excluded from growth rate (zero previous baseline): {{models}}.",
@@ -5282,7 +5292,9 @@
         "increase": "Model spend · Increase",
         "decrease": "Model spend · Decrease",
         "movement": "Model spend · Absolute movement",
-        "growth": "Model spend · Growth rate"
+        "growth": "Model spend · Growth rate",
+        "growthDecrease": "Model spend · Percentage decrease",
+        "growthAbsolute": "Model spend · Percentage change"
       },
       "calls": "Its call count went from {{before}} to {{after}}. Aggregates alone cannot establish the cause.",
       "incomplete": "Complete, comparable costs are unavailable for this calculation.",

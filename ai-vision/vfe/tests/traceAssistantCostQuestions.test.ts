@@ -1306,3 +1306,798 @@ test("guardrails catch previous-period overlap, mixed currencies, and allow sing
   assert.equal(jpyScenario.supported, true)
   assert.match(jpyScenario.text, /JPY 60.*JPY 150/)
 })
+
+type CustomRow = {
+  value: string
+  amount: string
+  calls: number
+  unknown?: number
+}
+
+async function customWindow(
+  previousRows: CustomRow[],
+  currentRows: CustomRow[]
+) {
+  const buildUsage = (rows: CustomRow[]) => {
+    const totalCalls = rows.reduce((s, r) => s + r.calls, 0)
+    const totalUnknown = rows.reduce((s, r) => s + (r.unknown ?? 0), 0)
+    const knownSum = rows
+      .filter((r) => !(r.unknown && r.unknown === r.calls))
+      .reduce((s, r) => s + Number(r.amount), 0)
+      .toString()
+    return {
+      totalCalls,
+      usage: usage(knownSum, totalCalls, totalUnknown),
+    }
+  }
+  return analyzeCosts(
+    {
+      kind: "window",
+      range,
+      metrics: {
+        agent_product: "Codex",
+        async load(params) {
+          const isCurrent = params.from === Number(range.from)
+          const rows = isCurrent ? currentRows : previousRows
+          const summary = buildUsage(rows)
+          return {
+            data: {
+              traceCount: rows.length,
+              errorCount: 0,
+              latencyMs: { count: 0, p95: null },
+              meta: {
+                ...params,
+                filters: [],
+                complete: true,
+                timeBoundary: "fromInclusiveToExclusive",
+              },
+              coverage: {
+                billableCalls: summary.totalCalls,
+                knownUsageCalls: summary.totalCalls,
+                knownTokens: summary.totalCalls * 10,
+              },
+              usage: summary.usage,
+              groups: rows.map((row) => ({
+                dimension: "model",
+                value: row.value,
+                callCount: row.calls,
+                usage: usage(row.amount, row.calls, row.unknown ?? 0),
+              })),
+            } as NativeTraceMetricsResponse,
+          }
+        },
+      },
+    },
+    new AbortController().signal,
+    () => {}
+  )
+}
+
+test("Finding 1: an absent model in an incomplete period never borrows period-wide coverage or another model's subtotal in either period order", async () => {
+  const partialRows: CustomRow[] = [
+    { value: "other-1", amount: "40", calls: 1 },
+    { value: "private-2", amount: "0", calls: 1, unknown: 1 },
+  ]
+  const classicOnly: CustomRow[] = [
+    { value: "classic-1", amount: "100", calls: 1 },
+  ]
+
+  // Order A: classic-1 present in previous, absent in incomplete current
+  const missingInCurrent = await customWindow(classicOnly, partialRows)
+  for (const [locale, question, allLabel, periodLabel] of [
+    ["en-US", "How did classic-1 spend change?", "All models", "Current"],
+    ["zh-CN", "classic-1 费用变化了多少？", "全部模型", "当前"],
+    ["ja-JP", "classic-1 の費用はどう変化しましたか？", "全モデル", "現在"],
+  ] as const) {
+    const { ask } = await conversation(missingInCurrent, locale)
+    const reply = ask(question)
+    assert.equal(reply.supported, false, `${locale}: ${question}`)
+    assert.match(reply.text, /classic-1/, `${locale}: names requested model`)
+    assert.ok(
+      reply.text.includes(`${periodLabel} · ${allLabel}`),
+      `${locale}: labels period-wide coverage as ${periodLabel} · ${allLabel}, got: ${reply.text}`
+    )
+    assert.ok(
+      !reply.text.includes(`${periodLabel} · classic-1`),
+      `${locale}: must never attribute period-wide subtotal/coverage to classic-1, got: ${reply.text}`
+    )
+  }
+
+  // Order B (reverse): classic-1 absent in incomplete previous, present in current
+  const missingInPrevious = await customWindow(partialRows, classicOnly)
+  for (const [locale, question, allLabel, periodLabel] of [
+    ["en-US", "How did classic-1 spend change?", "All models", "Previous"],
+    ["zh-CN", "classic-1 费用变化了多少？", "全部模型", "上一时段"],
+    ["ja-JP", "classic-1 の費用はどう変化しましたか？", "全モデル", "前期間"],
+  ] as const) {
+    const { ask } = await conversation(missingInPrevious, locale)
+    const reply = ask(question)
+    assert.equal(reply.supported, false, `${locale}: ${question}`)
+    assert.match(reply.text, /classic-1/, `${locale}: names requested model`)
+    assert.ok(
+      reply.text.includes(`${periodLabel} · ${allLabel}`),
+      `${locale}: labels period-wide coverage as ${periodLabel} · ${allLabel}, got: ${reply.text}`
+    )
+    assert.ok(
+      !reply.text.includes(`${periodLabel} · classic-1`),
+      `${locale}: must never attribute period-wide subtotal/coverage to classic-1, got: ${reply.text}`
+    )
+  }
+
+  // Contrast: when classic-1 itself has complete pricing in both periods despite
+  // another unpriced model in current, classic-1 still compares cleanly.
+  const classicComplete = await customWindow(classicOnly, [
+    { value: "classic-1", amount: "50", calls: 1 },
+    { value: "private-2", amount: "0", calls: 1, unknown: 1 },
+  ])
+  const okReply = (await conversation(classicComplete, "en-US")).ask(
+    "How did classic-1 spend change?"
+  )
+  assert.equal(okReply.supported, true)
+  assert.match(okReply.text, /USD 100\.00.*USD 50\.00.*−USD 50\.00.*−50\.00%/)
+})
+
+test("Finding 2: unified usage-scenario parser keeps EN/ZH/JA phrasings aligned between asksCost routing and local Cost answers", async () => {
+  const { costCoverage } = usage("1.25", 1)
+  const trace = await analyzeCosts(
+    { kind: "trace", evidence: { coverage: costCoverage, total: "1.25" } },
+    new AbortController().signal,
+    () => assert.fail("trace analysis must stay local")
+  )
+  const en = await conversation(trace, "en-US")
+  const zh = await conversation(trace, "zh-CN")
+  const ja = await conversation(trace, "ja-JP")
+
+  for (const [conv, q, expectedAfter] of [
+    [en, "If usage rises by 20%, how much will we pay?", 1.5],
+    [en, "If usage goes up by 20%, how much will we pay?", 1.5],
+    [en, "If usage goes down by 20%, how much will we pay?", 1.0],
+    [en, "If usage goes down to 20%, how much will we pay?", 0.25],
+    [zh, "把用量降到基线的 20%，费用是多少？", 0.25],
+    [zh, "如果用量降到 20%，费用是多少？", 0.25],
+    [zh, "如果把用量降到基线的 20% 呢？", 0.25],
+    [zh, "把用量降到基线的 20% 呢？", 0.25],
+    [zh, "如果将用量缩减至基线的 20% 呢？", 0.25],
+    [zh, "如果用量涨 20%，费用是多少？", 1.5],
+    [zh, "用量涨 20% 要花多少钱？", 1.5],
+    [zh, "如果用量涨 20% 呢？", 1.5],
+    [ja, "利用量をベースラインの 20% に削減したら？", 0.25],
+    [ja, "利用量をベースラインの 20% まで下げたら？", 0.25],
+    [ja, "利用量が 20% 増えたらいくらになりますか？", 1.5],
+  ] as const) {
+    assert.equal(asksCost(q), true, `asksCost must stay local: ${q}`)
+    const reply = conv.ask(q)
+    assert.equal(reply.supported, true, q)
+    assert.equal(reply.topic, "savings", q)
+    assert.deepEqual(
+      reply.chart?.rows.map((r) => r.value),
+      [1.25, expectedAfter],
+      q
+    )
+  }
+
+  // Model-ID-bearing scenario questions also stay local before resolveModel()
+  assert.equal(asksCost("What if we increase gpt-4o usage by 20%?"), true)
+  assert.equal(asksCost("如果把 o3 的用量降到基线的 20% 呢？"), true)
+
+  // Non-cost questions remain outside Cost routing
+  for (const q of [
+    "If the tool fails, what happens?",
+    "如果这个工具失败了会怎样？",
+    "Which model had the highest usage?",
+    "Please check if model-c usage increased by 20%.",
+  ]) {
+    assert.equal(asksCost(q), false, q)
+  }
+})
+
+test("Finding 3: combined ranking + usage scenario resolves the requested ranking criterion before scaling, and clarifies ties or ambiguity", async () => {
+  const result = await customWindow(
+    [
+      { value: "model-a", amount: "2", calls: 2 },
+      { value: "model-b", amount: "80", calls: 8 },
+      { value: "model-c", amount: "100", calls: 10 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ],
+    [
+      { value: "model-a", amount: "6", calls: 6 },
+      { value: "model-b", amount: "100", calls: 10 },
+      { value: "model-c", amount: "40", calls: 4 },
+      { value: "model-d", amount: "50", calls: 5 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ]
+  )
+  const en = await conversation(result, "en-US")
+  const zh = await conversation(result, "zh-CN")
+  const ja = await conversation(result, "ja-JP")
+
+  // One-turn highest growth percentage picks model-a (USD 6 -> USD 7.20), not model-b
+  for (const q of [
+    "What if we increase usage by 20% for the model with the highest spend growth percentage?",
+    "What if we increase usage by 20% for the model with the highest spend growth rate?",
+    "What if we increase usage of the model with the highest spend growth percentage by 20%?",
+    "What if we increase usage by 20% for the fastest-growing model?",
+    "What if we increase usage by 20% for the model whose spend grew fastest?",
+  ]) {
+    assert.equal(asksCost(q), true, q)
+    const reply = en.ask(q)
+    assert.equal(reply.supported, true, q)
+    assert.equal(reply.topic, "savings", q)
+    assert.equal(reply.model, "model-a", q)
+    assert.deepEqual(
+      reply.chart?.rows.map((r) => r.value),
+      [6, 7.2],
+      q
+    )
+  }
+
+  // Two-turn flow matches one-turn flow
+  const turn1 = en.ask("Which model had the highest spend growth percentage?")
+  assert.equal(turn1.model, "model-a")
+  const turn2 = en.ask("What if we increase its usage by 20%?", turn1)
+  assert.equal(turn2.supported, true)
+  assert.equal(turn2.model, "model-a")
+  assert.deepEqual(
+    turn2.chart?.rows.map((r) => r.value),
+    [6, 7.2]
+  )
+
+  // Reduce usage on growth winner also works without conflicting with "growth"
+  const cutGrowth = en.ask(
+    "What if we reduce usage by 20% for the model with the highest spend growth percentage?"
+  )
+  assert.equal(cutGrowth.supported, true)
+  assert.equal(cutGrowth.model, "model-a")
+  assert.deepEqual(
+    cutGrowth.chart?.rows.map((r) => r.value),
+    [6, 4.8]
+  )
+
+  // Explicit highest current spend remains on model-b (USD 100 -> USD 120)
+  for (const q of [
+    "What if we increase usage by 20% for the most expensive model?",
+    "What if we increase usage by 20% for the model with the highest spend?",
+  ]) {
+    const reply = en.ask(q)
+    assert.equal(reply.supported, true, q)
+    assert.equal(reply.model, "model-b", q)
+    assert.deepEqual(
+      reply.chart?.rows.map((r) => r.value),
+      [100, 120],
+      q
+    )
+  }
+
+  // Other ranking criteria in one turn (including past-tense relative clauses)
+  for (const q of [
+    "What if we increase usage by 20% for the model with the largest cost increase?",
+    "What if we increase usage by 20% for the model whose spend grew the most?",
+  ]) {
+    const onIncrease = en.ask(q)
+    assert.equal(onIncrease.supported, true, q)
+    assert.equal(onIncrease.model, "model-d", q)
+    assert.deepEqual(
+      onIncrease.chart?.rows.map((r) => r.value),
+      [50, 60],
+      q
+    )
+  }
+
+  const cutMostIncreased = en.ask(
+    "If we cut usage by 20% for the model whose spend increased the most, how much would we save?"
+  )
+  assert.equal(cutMostIncreased.supported, true)
+  assert.equal(cutMostIncreased.model, "model-d")
+  assert.deepEqual(
+    cutMostIncreased.chart?.rows.map((r) => r.value),
+    [50, 40]
+  )
+
+  const onMostDecreased = en.ask(
+    "What if we increase usage by 20% for the model whose cost decreased the most?"
+  )
+  assert.equal(onMostDecreased.supported, true)
+  assert.equal(onMostDecreased.model, "model-c")
+  assert.deepEqual(
+    onMostDecreased.chart?.rows.map((r) => r.value),
+    [40, 48]
+  )
+
+  const onMovement = en.ask(
+    "What if we increase usage by 20% for the model with the largest spending change?"
+  )
+  assert.equal(onMovement.model, "model-c")
+  assert.deepEqual(
+    onMovement.chart?.rows.map((r) => r.value),
+    [40, 48]
+  )
+
+  const onPctDec = en.ask(
+    "What if we cut usage by 20% for the model with the largest percentage decrease in cost?"
+  )
+  assert.equal(onPctDec.model, "model-c")
+  assert.deepEqual(
+    onPctDec.chart?.rows.map((r) => r.value),
+    [40, 32]
+  )
+
+  // ZH and JA combined one-turn prompts
+  const zhGrowth = zh.ask("如果费用增长率最高的模型用量增加 20%，费用是多少？")
+  assert.equal(zhGrowth.supported, true)
+  assert.equal(zhGrowth.model, "model-a")
+  assert.deepEqual(
+    zhGrowth.chart?.rows.map((r) => r.value),
+    [6, 7.2]
+  )
+  const jaGrowth = ja.ask(
+    "費用の増加率が最も高いモデルの利用量を 20% 増加すると？"
+  )
+  assert.equal(jaGrowth.supported, true)
+  assert.equal(jaGrowth.model, "model-a")
+  assert.deepEqual(
+    jaGrowth.chart?.rows.map((r) => r.value),
+    [6, 7.2]
+  )
+  const jaExpensive = ja.ask("費用が最も高いモデルの利用量を 20% 削減すると？")
+  assert.equal(jaExpensive.supported, true)
+  assert.equal(jaExpensive.model, "model-b")
+  assert.deepEqual(
+    jaExpensive.chart?.rows.map((r) => r.value),
+    [100, 80]
+  )
+
+  // Ambiguous combined target fails closed
+  for (const q of [
+    "What if we increase usage by 20% for the most expensive and fastest-growing model?",
+    "What if we increase usage by 20% for the top model?",
+  ]) {
+    const reply = en.ask(q)
+    assert.equal(reply.supported, false, q)
+    assert.equal(reply.chart, undefined, q)
+  }
+
+  // Exact primary-metric tie asks for clarification with selectable choices
+  const tiedWindow = await customWindow(
+    [
+      { value: "model-a", amount: "2", calls: 2 },
+      { value: "model-x", amount: "5", calls: 5 },
+    ],
+    [
+      { value: "model-a", amount: "6", calls: 6 },
+      { value: "model-x", amount: "15", calls: 15 },
+    ]
+  )
+  const tiedConv = await conversation(tiedWindow, "en-US")
+  const tiedReply = tiedConv.ask(
+    "What if we increase usage by 20% for the model with the highest spend growth percentage?"
+  )
+  assert.equal(tiedReply.supported, false)
+  assert.deepEqual(tiedReply.choices?.map((c) => c.label).sort(), [
+    "model-a",
+    "model-x",
+  ])
+  const chosenA = tiedReply.choices!.find((c) => c.label === "model-a")!
+  const resolvedA = tiedConv.ask(chosenA.question)
+  assert.equal(resolvedA.supported, true)
+  assert.equal(resolvedA.model, "model-a")
+  assert.deepEqual(
+    resolvedA.chart?.rows.map((r) => r.value),
+    [6, 7.2]
+  )
+
+  // All-zero-baseline window fails closed for growth-rate target
+  const zeroBase = await customWindow(
+    [],
+    [{ value: "model-d", amount: "50", calls: 5 }]
+  )
+  const zeroReply = (await conversation(zeroBase, "en-US")).ask(
+    "What if we increase usage by 20% for the model with the highest spend growth percentage?"
+  )
+  assert.equal(zeroReply.supported, false)
+  assert.match(zeroReply.text, /zero previous baseline.*model-d/i)
+})
+
+test("Finding 4: historical usage premise checks report measured cost changes instead of projecting forecasts (EN/ZH/JA)", async () => {
+  const result = await multiModelWindow()
+  for (const [locale, question, unverifiedRe] of [
+    [
+      "en-US",
+      "Please check if model-c usage is increased by 20%. What was the actual cost change?",
+      /cannot be verified from cost totals alone/i,
+    ],
+    [
+      "en-US",
+      "If model-c usage increased by 20%, what was the actual cost change?",
+      /cannot be verified from cost totals alone/i,
+    ],
+    [
+      "en-US",
+      "Verify whether model-c usage rose by 20%. How did its cost actually change?",
+      /cannot be verified from cost totals alone/i,
+    ],
+    [
+      "zh-CN",
+      "请检查 model-c 的用量是否增加了 20%，实际费用变化是多少？",
+      /无法核实所述的用量变化/,
+    ],
+    [
+      "ja-JP",
+      "model-c の利用量が 20% 増加したか確認してください。実際の費用変化は？",
+      /利用量の変化を確認できません/,
+    ],
+  ] as const) {
+    assert.equal(asksCost(question), true, question)
+    const { ask } = await conversation(result, locale)
+    const reply = ask(question)
+    assert.equal(reply.supported, true, question)
+    assert.equal(reply.topic, "change", question)
+    assert.equal(reply.model, "model-c", question)
+    assert.match(reply.text, /USD 100\.00.*USD 40\.00.*−USD 60\.00/, question)
+    assert.match(reply.text, /−60\.00%/, question)
+    assert.match(reply.text, unverifiedRe, question)
+    assert.doesNotMatch(reply.text, /USD 48\.00/, question)
+    assert.deepEqual(
+      reply.chart?.rows.map((r) => r.value),
+      [100, 40],
+      question
+    )
+  }
+
+  // Explicit hypothetical scenarios still produce the USD 48 projection
+  const en = await conversation(result, "en-US")
+  for (const q of [
+    "What if we increase model-c usage by 20%?",
+    "If model-c usage is increased by 20%, what would it cost?",
+  ]) {
+    const forecast = en.ask(q)
+    assert.equal(forecast.supported, true, q)
+    assert.equal(forecast.topic, "savings", q)
+    assert.equal(forecast.model, "model-c", q)
+    assert.deepEqual(
+      forecast.chart?.rows.map((r) => r.value),
+      [40, 48],
+      q
+    )
+  }
+})
+
+test("Finding 5: undirected change rankings select absolute movement across EN/ZH/JA while explicit increase/decrease stay directional", async () => {
+  const result = await multiModelWindow()
+  const en = await conversation(result, "en-US")
+  const zh = await conversation(result, "zh-CN")
+  const ja = await conversation(result, "ja-JP")
+
+  for (const [conv, q] of [
+    [en, "Which model had the largest spending change?"],
+    [en, "Which model had the largest cost change?"],
+    [en, "Which model had the biggest change in spend?"],
+    [en, "Which model had the largest spend difference?"],
+    [zh, "哪个模型花费变化最大？"],
+    [zh, "哪个模型支出变动最大？"],
+    [zh, "哪个模型费用差额最大？"],
+    [ja, "どのモデルの費用変化が最も大きい？"],
+    [ja, "コストの変動が一番大きいモデルは？"],
+    [ja, "費用の差額が最大のモデルは？"],
+  ] as const) {
+    const reply = conv.ask(q)
+    assert.equal(reply.supported, true, q)
+    assert.equal(reply.rankMode, "movement", q)
+    assert.equal(reply.model, "model-c", q)
+    assert.match(reply.text, /−USD 60\.00/, q)
+    assert.deepEqual(
+      reply.comparison?.rows.slice(0, 2).map((r) => r.label),
+      ["model-c", "model-d"],
+      q
+    )
+  }
+
+  const inc = en.ask("Which model had the largest spending increase?")
+  assert.equal(inc.rankMode, "increase")
+  assert.equal(inc.model, "model-d")
+
+  const dec = en.ask("Which model had the largest spending decrease?")
+  assert.equal(dec.rankMode, "decrease")
+  assert.equal(dec.model, "model-c")
+})
+
+test("Finding 6: directional growth rankings expose rankDirection and distinct titles even with >5 comparable models", async () => {
+  const sixComparable = await customWindow(
+    [
+      { value: "model-g", amount: "1", calls: 1 },
+      { value: "model-a", amount: "2", calls: 2 },
+      { value: "model-e", amount: "10", calls: 1 },
+      { value: "model-b", amount: "80", calls: 8 },
+      { value: "model-f", amount: "50", calls: 5 },
+      { value: "model-c", amount: "100", calls: 10 },
+    ],
+    [
+      { value: "model-g", amount: "4", calls: 4 }, // +300%
+      { value: "model-a", amount: "6", calls: 6 }, // +200%
+      { value: "model-e", amount: "20", calls: 2 }, // +100%
+      { value: "model-b", amount: "100", calls: 10 }, // +25%
+      { value: "model-f", amount: "50", calls: 5 }, // 0%
+      { value: "model-c", amount: "40", calls: 4 }, // -60% (6th in signed order!)
+      { value: "model-d", amount: "50", calls: 5 }, // zero baseline
+    ]
+  )
+  const en = await conversation(sixComparable, "en-US")
+
+  const pctDec = en.ask(
+    "Which model had the largest percentage decrease in cost?"
+  )
+  assert.equal(pctDec.supported, true)
+  assert.equal(pctDec.rankMode, "growth")
+  assert.equal(pctDec.rankDirection, "decrease")
+  assert.equal(pctDec.model, "model-c")
+  assert.equal(pctDec.comparison?.title, "Model spend · Percentage decrease")
+  assert.deepEqual(
+    pctDec.comparison?.rows.map((r) => r.label),
+    ["model-c"]
+  )
+
+  const pctChange = en.ask(
+    "Which model had the largest percentage change in spending?"
+  )
+  assert.equal(pctChange.supported, true)
+  assert.equal(pctChange.rankMode, "growth")
+  assert.equal(pctChange.rankDirection, "absolute")
+  assert.equal(pctChange.model, "model-g")
+  assert.equal(pctChange.comparison?.title, "Model spend · Percentage change")
+
+  const pctInc = en.ask("Which model had the highest spend growth rate?")
+  assert.equal(pctInc.rankMode, "growth")
+  assert.equal(pctInc.rankDirection, "increase")
+  assert.equal(pctInc.comparison?.title, "Model spend · Growth rate")
+
+  const signedSwitch = en.ask("What about by growth rate?", pctDec)
+  assert.equal(signedSwitch.rankMode, "growth")
+  assert.equal(signedSwitch.rankDirection, "signed")
+})
+
+test("Finding 7: empty directional growth results report no matching comparable model and list zero-baseline exclusions separately", async () => {
+  // 5 comparable models flat or up (model-c prev changed from 100 to 20) + 1 zero-baseline model-d
+  const noDecreases = await customWindow(
+    [
+      { value: "model-a", amount: "2", calls: 2 },
+      { value: "model-b", amount: "80", calls: 8 },
+      { value: "model-c", amount: "20", calls: 2 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ],
+    [
+      { value: "model-a", amount: "6", calls: 6 },
+      { value: "model-b", amount: "100", calls: 10 },
+      { value: "model-c", amount: "40", calls: 4 },
+      { value: "model-d", amount: "50", calls: 5 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ]
+  )
+  for (const [locale, question, matchRe, wrongAllZeroRe] of [
+    [
+      "en-US",
+      "Which model had the largest percentage decrease in cost?",
+      /No comparable model had a percentage spend decrease.*Excluded from growth rate.*model-d/i,
+      /every model had a zero previous baseline/i,
+    ],
+    [
+      "zh-CN",
+      "哪个模型费用降幅最大？",
+      /没有可比模型的费用较上期出现百分比下降.*未计入增长率排行.*model-d/,
+      /基线费用均为零/,
+    ],
+    [
+      "ja-JP",
+      "費用の減少率が最も大きいモデルは？",
+      /減少した比較可能なモデルはありません.*除外.*model-d/,
+      /前期ベースラインがゼロのため増加率を計算できません/,
+    ],
+  ] as const) {
+    const reply = (await conversation(noDecreases, locale)).ask(question)
+    assert.equal(reply.supported, true, locale)
+    assert.equal(reply.rankMode, "growth", locale)
+    assert.equal(reply.rankDirection, "decrease", locale)
+    assert.match(reply.text, matchRe, locale)
+    assert.doesNotMatch(reply.text, wrongAllZeroRe, locale)
+  }
+
+  // Inverse: all 5 comparable models decreased + 1 zero-baseline model-d
+  const noIncreases = await customWindow(
+    [
+      { value: "model-a", amount: "6", calls: 6 },
+      { value: "model-b", amount: "100", calls: 10 },
+      { value: "model-c", amount: "100", calls: 10 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "20", calls: 2 },
+    ],
+    [
+      { value: "model-a", amount: "2", calls: 2 },
+      { value: "model-b", amount: "80", calls: 8 },
+      { value: "model-c", amount: "40", calls: 4 },
+      { value: "model-d", amount: "50", calls: 5 },
+      { value: "model-s", amount: "50", calls: 5 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ]
+  )
+  const incReply = (await conversation(noIncreases, "en-US")).ask(
+    "Which model had the highest percentage increase in cost?"
+  )
+  assert.equal(incReply.supported, true)
+  assert.equal(incReply.rankMode, "growth")
+  assert.equal(incReply.rankDirection, "increase")
+  assert.match(
+    incReply.text,
+    /No comparable model had a percentage spend increase.*Excluded from growth rate.*model-d/i
+  )
+  assert.doesNotMatch(
+    incReply.text,
+    /every model had a zero previous baseline/i
+  )
+
+  // Genuinely all zero baselines still uses noGrowthBaseline
+  const allZero = await customWindow(
+    [],
+    [{ value: "model-d", amount: "50", calls: 5 }]
+  )
+  const allZeroReply = (await conversation(allZero, "en-US")).ask(
+    "Which model had the largest percentage decrease in cost?"
+  )
+  assert.equal(allZeroReply.supported, true)
+  assert.equal(allZeroReply.rankMode, "growth")
+  assert.equal(allZeroReply.rankDirection, "decrease")
+  assert.match(
+    allZeroReply.text,
+    /every model had a zero previous baseline.*model-d/i
+  )
+})
+
+test("audit regressions: change nouns, ambiguous rankings, billing pay routing, actual-wording forecasts, and EN/ZH/JA scenario forms", async () => {
+  const result = await multiModelWindow()
+  const en = await conversation(result, "en-US")
+  const zh = await conversation(result, "zh-CN")
+  const ja = await conversation(result, "ja-JP")
+
+  // P1 #1: valid change nouns stay disjoint from currentSpendPattern
+  for (const q of [
+    "Which model had the largest cost decline?",
+    "Which model had the largest cost reduction?",
+  ]) {
+    const reply = en.ask(q)
+    assert.equal(reply.supported, true, q)
+    assert.equal(reply.rankMode, "decrease", q)
+    assert.equal(reply.model, "model-c", q)
+  }
+  const deltaRank = en.ask("Which model had the largest cost delta?")
+  assert.equal(deltaRank.supported, true)
+  assert.equal(deltaRank.rankMode, "movement")
+  assert.equal(deltaRank.model, "model-c")
+
+  const declineScenario = en.ask(
+    "What if we increase usage by 20% for the model with the biggest cost decline?"
+  )
+  assert.equal(declineScenario.supported, true)
+  assert.equal(declineScenario.model, "model-c")
+  assert.deepEqual(
+    declineScenario.chart?.rows.map((r) => r.value),
+    [40, 48]
+  )
+
+  // P1 #1: genuinely ambiguous rankings ask for clarification instead of defaulting to increase
+  for (const [conv, q] of [
+    [en, "Which model had the largest cost increase or decrease?"],
+    [zh, "哪个模型的费用增加还是减少最多？"],
+    [ja, "費用の増加または減少が最も大きいモデルは？"],
+    [en, "Which model is the most expensive and fastest-growing?"],
+  ] as const) {
+    const reply = conv.ask(q)
+    assert.equal(reply.supported, false, q)
+    assert.equal(reply.rankMode, undefined, q)
+    assert.equal(reply.comparison, undefined, q)
+    assert.ok((reply.choices?.length ?? 0) >= 2, `choices expected for: ${q}`)
+    // Clicking a clarification choice resolves cleanly
+    const resolved = conv.ask(reply.choices![0].question, undefined)
+    assert.equal(resolved.supported, true, `choice failed for: ${q}`)
+  }
+
+  // P1 #2: English billing "pay" questions & non-% pay usage scenarios stay local
+  assert.equal(asksCost("How much did we pay?"), true)
+  const paid = en.ask("How much did we pay?")
+  assert.equal(paid.supported, true)
+  assert.equal(paid.topic, "total")
+  assert.match(paid.text, /USD 256\.00/)
+
+  for (const q of [
+    "If we double usage, how much will we pay?",
+    "How much would we pay if we cut usage in half?",
+    "What will we pay if we double usage?",
+  ]) {
+    assert.equal(asksCost(q), true, `must stay local: ${q}`)
+    const reply = en.ask(q)
+    assert.equal(reply.supported, false, q)
+    assert.equal(reply.chart, undefined, q)
+  }
+  // Non-cost pay/payment phrases remain outside Cost
+  for (const q of [
+    "Why did the payment API fail?",
+    "Inspect the JSON payload",
+    "Pay attention to the error span",
+    "How much time did we spend?",
+  ]) {
+    assert.equal(asksCost(q), false, q)
+  }
+
+  // P1 #3: hypothetical forecasts mentioning "actual"/"observed"/"实际"/"実際" still forecast
+  for (const [conv, q] of [
+    [en, "If we reduce model-s usage by 20%, what would the actual cost be?"],
+    [en, "What if we reduce usage by 20% from observed spend for model-s?"],
+    [zh, "如果把 model-s 用量减少 20%，实际费用会是多少？"],
+    [ja, "model-s の利用量を 20% 削減すると、実際の費用はいくらになりますか？"],
+  ] as const) {
+    assert.equal(asksCost(q), true, q)
+    const reply = conv.ask(q)
+    assert.equal(reply.supported, true, q)
+    assert.equal(reply.topic, "savings", q)
+    assert.equal(reply.model, "model-s", q)
+    assert.deepEqual(
+      reply.chart?.rows.map((r) => r.value),
+      [60, 48],
+      q
+    )
+  }
+
+  // P2 #4: Chinese historical premise check using 降到 20% reports measured change
+  const zhCheckDropTo = zh.ask(
+    "请检查 model-c 用量是否降到 20%，实际费用变化是多少？"
+  )
+  assert.equal(zhCheckDropTo.supported, true)
+  assert.equal(zhCheckDropTo.topic, "change")
+  assert.equal(zhCheckDropTo.model, "model-c")
+  assert.match(zhCheckDropTo.text, /−USD 60\.00.*−60\.00%/)
+  assert.match(zhCheckDropTo.text, /无法核实所述的用量变化/)
+  // Bare ungrounded 降到20%呢？ still fails closed
+  assert.equal(zh.ask("降到20%呢？").supported, false)
+
+  // P2 #5: "usage of <ranked model> by 20%" with target-clause increase/drop verbs
+  const ofIncrease = en.ask(
+    "What if we increase usage of the model with the largest cost increase by 20%?"
+  )
+  assert.equal(ofIncrease.supported, true)
+  assert.equal(ofIncrease.model, "model-d")
+  assert.deepEqual(
+    ofIncrease.chart?.rows.map((r) => r.value),
+    [50, 60]
+  )
+  const ofDrop = en.ask(
+    "What if we reduce usage of the model with the largest cost drop by 20%?"
+  )
+  assert.equal(ofDrop.supported, true)
+  assert.equal(ofDrop.model, "model-c")
+  assert.deepEqual(
+    ofDrop.chart?.rows.map((r) => r.value),
+    [40, 32]
+  )
+
+  // P2 #6: Natural JA/ZH/EN scenario phrasings (including JA i18n wording)
+  for (const [conv, q, expectedModel, expectedAfter] of [
+    [ja, "利用量をベースラインの20%にすると費用はいくら？", undefined, 51.2],
+    [
+      ja,
+      "利用量をベースラインの 20% にした場合の推定費用は？",
+      undefined,
+      51.2,
+    ],
+    [ja, "利用量を今の20%まで減らすとコストは？", undefined, 51.2],
+    [zh, "如果把 model-s 用量降为 20%，费用是多少？", "model-s", 12],
+    [en, "If we scale usage up by 150%, what will we pay?", undefined, 640],
+    [en, "What if we scale usage down by 20%?", undefined, 204.8],
+  ] as const) {
+    assert.equal(asksCost(q), true, `asksCost: ${q}`)
+    const reply = conv.ask(q)
+    assert.equal(reply.supported, true, q)
+    assert.equal(reply.topic, "savings", q)
+    if (expectedModel) assert.equal(reply.model, expectedModel, q)
+    assert.equal(reply.chart?.rows[1].value, expectedAfter, q)
+  }
+})

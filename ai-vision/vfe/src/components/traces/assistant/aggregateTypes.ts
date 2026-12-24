@@ -7,6 +7,8 @@ export type CostRankMode =
   | "movement"
   | "growth"
 
+export type GrowthDirection = "signed" | "increase" | "decrease" | "absolute"
+
 export type CostComparisonRow = {
   label: string
   baselineValue: number
@@ -39,6 +41,7 @@ export type AggregateReply = {
   model?: string
   period?: "current" | "previous"
   rankMode?: CostRankMode
+  rankDirection?: GrowthDirection
   chart?: { title: string; kind: ChartKind; rows: Datum[]; initial?: number }
   comparison?: CostComparisonChartSpec
   followUps?: string[]
@@ -129,7 +132,7 @@ export function unsupportedDimension(q: string) {
 export const modelWords = /模型|モデル|\b(?:models?|llms?)\b/i
 export const callWords = /调用|呼び出|\bcalls?\b/i
 export const superlative =
-  /最[多贵高大快慢长]|最も|\b(?:most|top|highest|largest|maximum|max|greatest|longest|busiest)\b/i
+  /最[多贵高大快慢长]|最も|一番|\b(?:most|top|highest|largest|biggest|maximum|max|greatest|longest|busiest)\b/i
 
 export function byModel(q: string) {
   return (
@@ -174,7 +177,7 @@ function modelMention(question: string, labels: string[]) {
   const residual = rest
     .replace(/["“「\x60]\s+["”」\x60]/g, " ")
     .replace(
-      /\b(?:year-over-year|period-over-period|per-model|hour-by-hour|what-if|top-\d+|p-?95|un[- ]?priced|non-billable)\b/g,
+      /\b(?:year-over-year|period-over-period|per-model|hour-by-hour|what-if|top-\d+|p-?95|un[- ]?priced|non-billable|fastest-growing|highest-spend|highest-cost|growth-rate|zero-baseline|non-zero)\b/g,
       " "
     )
   if (
@@ -191,7 +194,7 @@ function modelMention(question: string, labels: string[]) {
   if (
     !matches.size &&
     explicit &&
-    !/^(?:is|was|has|had|did|are|do|does|with|in|for|by|on|at|the|and|that|last|this|each|from|or|to|costs?|contribut\w*|increas\w*|chang\w*|drove|grew|spent|spend\w*|usage|tokens?|charges?|calls?|account\w*|most|p95|latency|pricing|prices?|rank\w*|breakdown|volume|comparison|trend|growth|total|usd|id|driver\w*|needs?|lacks?|missing|generated|makes?|used|uses?|saw|added|would|can|saved|lead\w*)$/.test(
+    !/^(?:is|was|has|had|did|are|do|does|with|in|for|by|on|at|the|and|that|whose|which|where|of|as|than|last|this|each|from|or|to|costs?|contribut\w*|increas\w*|decreas\w*|drop\w*|fell|rose|declin\w*|mov\w*|shift\w*|swing\w*|swung|chang\w*|drove|grew|spent|spend\w*|usage|tokens?|charges?|calls?|account\w*|most|p95|latency|pricing|prices?|rank\w*|breakdown|volume|comparison|trend|growth|total|usd|id|driver\w*|needs?|lacks?|missing|generated|makes?|used|uses?|saw|added|would|can|saved|lead\w*)$/.test(
       explicit
     )
   )
