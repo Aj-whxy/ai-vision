@@ -249,7 +249,7 @@ function actionIntent(match: RegExpExecArray): SpendIntent {
       : "measurement"
   if (duration.test(unit)) return "measurement"
   if (quantity && otherCount.test(unit)) return "measurement"
-  if (/^钱(?!包)/.test(unit)) return "cost"
+  if (tokenCharge.test(unit)) return "cost"
   if (match.groups?.debit) {
     if (!account.test(match.input)) return "unknown"
     // A balance deduction asks for money unless the unit identifies a count.
@@ -306,13 +306,24 @@ function chineseIntent(question: string): SpendIntent {
 // Mask non-billing idioms and technical service/operational names before
 // evaluating active/passive billing verbs (charge/charged/bill/billed/pay/paid).
 const enNonBillingIdioms =
-  /\b(?:in|take|took|taking|put)\s+charge\b|\bfree\s+of\s+charge\b|\b(?:battery|phone|laptop|device|tablet|watch|car|vehicle|ev|headphones?|earbuds?|controller|power\s*bank|capacitor|cell)\b[^?.!]{0,24}\bcharg(?:e|es|ed|ing)\b|\bcharg(?:e|es|ed|ing)\b[^?.!]{0,24}\b(?:battery|phone|laptop|device|tablet|watch|car|vehicle|ev|headphones?|earbuds?|controller|power\s*bank|capacitor|cell)\b|\b(?:electric(?:al)?|positive|negative|static|net|surface|ion)\s+charges?\b|\bcharge\s+(?:level|state|cycle|capacity|density|carrier)\b|\bcharged\s+with\b|\bcharg(?:e|es|ed|ing)\s+(?:ahead|forward|at|into)\b|\b(?:(?:the|a|this|that|our|my|their|credit\s+card|card|stripe|api)\s+)?(?:billing|charge|payment)(?:\s+(?:check|step|sync|hook|validation|verification))?\s+(?:(?:is|was|are|were|been)\s+)?(?:fail(?:ed|s|ing)?|succeed(?:ed|s|ing)?|timed?\s+out|error(?:ed)?|crash(?:ed|es|ing)?|declin(?:ed|es)|reject(?:ed|s)|pend(?:ing|ed)|retri(?:ed|es)|process(?:ed|ing)?|complet(?:ed|es))\b|\bbill\s+of\s+(?:materials|lading|rights|sale|health|exchange)\b|\bpay(?:ing|s)?\s+attention\b|\bpaid\s+attention\b|\bpay(?:ing|s)?\s+off\b|\bpaid\s+off\b|\b(?:billing|charge|payment)[-_ ]?(?:api|service|endpoint|module|webhook|worker|job|task|error|failure|exception|timeout|bug|issue|crash|outage|handler|flow|pipeline|system|status|code)s?\b/gi
+  /\b(?:in|take|took|taking|put)\s+charge\b|\bfree\s+of\s+charge\b|\b(?:battery|phone|laptop|device|tablet|watch|car|vehicle|ev|headphones?|earbuds?|controller|power\s*bank|capacitor|cell)\b[^?.!]{0,24}\bcharg(?:e|es|ed|ing)\b|\bcharg(?:e|es|ed|ing)\b[^?.!]{0,24}\b(?:battery|phone|laptop|device|tablet|watch|car|vehicle|ev|headphones?|earbuds?|controller|power\s*bank|capacitor|cell)\b|\b(?:electric(?:al)?|positive|negative|static|net|surface|ion)\s+charges?\b|\bcharge\s+(?:level|state|cycle|capacity|density|carrier)\b|\bcharged\s+with\b|\bcharg(?:e|es|ed|ing)\s+(?:ahead|forward)\b|\b(?:(?:the|a|this|that|our|my|their|credit\s+card|card|stripe|api)\s+)?(?:billing|charge|payment)(?:\s+(?:check|step|sync|hook|validation|verification))?\s+(?:(?:is|was|are|were|been)\s+)?(?:fail(?:ed|s|ing)?|succeed(?:ed|s|ing)?|timed?\s+out|error(?:ed)?|crash(?:ed|es|ing)?|declin(?:ed|es)|reject(?:ed|s)|pend(?:ing|ed)|retri(?:ed|es)|process(?:ed|ing)?|complet(?:ed|es))\b|\bbill\s+of\s+(?:materials|lading|rights|sale|health|exchange)\b|\bpay(?:ing|s)?\s+attention\b|\bpaid\s+attention\b|\bpay(?:ing|s)?\s+off\b|\bpaid\s+off\b|\b(?:billing|charge|payment)[-_ ]?(?:api|service|endpoint|module|webhook|worker|job|task|error|failure|exception|timeout|bug|issue|crash|outage|handler|flow|pipeline|system|status|code)s?\b/gi
 
 const cjkNonBillingIdioms =
   /(?:課金|請求|支払[い]?|決済)\s*(?:API|サービス|エンドポイント|モジュール|システム|エラー|障害|失敗|タイムアウト|処理|Webhook)|(?:计费|收费|扣费|账单|支付|付款)\s*(?:API|接口|服务|模块|系统|报错|失败|错误|超时|异常)/gi
 
-const enDirectCostKeywords =
-  /\b(?:cost(?:s|ing)?|prices?|priced|pricing|un[- ]?priced|expensive|savings|save money|money spent|dollars?|monetary|usd|cny|jpy|eur)\b/i
+// Single source of truth for English change/rate stems so level-based
+// currentSpendPattern stays structurally disjoint from every change noun.
+const enIncreaseStem =
+  "increas\\w*|grew|growth|grow(?:s|ing)?|ris(?:e|es|en|ing)|rose|jump\\w*|surg\\w*|spik\\w*|gain\\w*"
+const enDecreaseStem =
+  "decreas\\w*|drop\\w*|declin\\w*|fell|fall\\w*|reduc\\w*|cut\\w*|lower\\w*|shrink\\w*|shrank"
+const enUndirectedStem =
+  "chang\\w*|movement|swing\\w*|shift\\w*|differenc\\w*|delta|varianc\\w*|fluctuat\\w*"
+
+const enDirectCostKeywords = new RegExp(
+  `\\b(?:cost(?:s|ing)?|prices?|pricing|(?:not(?:\\s+yet)?|aren['’]t|isn['’]t|un[- ]?)\\s*priced|expensive|savings|save money|money spent|dollars?|monetary\\s+(?:${enIncreaseStem}|${enDecreaseStem}|${enUndirectedStem})|usd|cny|jpy|eur)\\b`,
+  "i"
+)
 
 const enBillNounOrVerb =
   /\b(?<![a-z0-9_-])(?:bills?|billed|billing)(?![a-z0-9_-])\b/i
@@ -342,7 +353,7 @@ const zhFeeQuestionPattern =
   /花钱|(?:怎么|如何|按什么|是否)收费|收费(?:吗|标准)|被收了多少(?:钱|费)?(?!\s*[条个件次份笔])|收了(?:我们|我)多少钱?|(?:^|[\s\p{P}])(?:总|合计|结算|消费)?金额[呢啊呀吗]?[？?]/u
 
 const cjkBillingChargePattern =
-  /账单|(?:怎么|如何|按什么|是否)收费|收费(?:多少|吗|标准)|收了(?:我们|我)?多少|被收了|(?:被)?扣(?:除|减|掉)?了?(?:我们|我)?多少(?:费用|费|钱)|(?:被)?扣费(?:了)?多少|請求(?:額|金額|され|された|は|が)|課金(?:額|され|された)|支払(?:い)?金額|支払った(?:金額|費用|額)|(?:いくら|どのくらい|どれくらい)(?:払|支払|請求|課金)/i
+  /账单|(?:怎么|如何|按什么|是否)收费|收费(?:多少|吗|标准)|收了(?:我们|我)?多少(?:费用|费|钱)(?![时力了]|接口|模块)|收了(?:我们|我)多少(?!\s*[条个件次份笔包])|被收了(?:我们|我)?多少(?:费用|费|钱)?(?!\s*[条个件次份笔包])|(?:被)?扣(?:除|减|掉)?了?(?:我们|我)?多少(?:费用|费|钱)(?![时力了]|接口|模块)|(?:被)?扣费(?:了)?多少|請求(?:額|金額|され|された|は|が)|課金(?:額|され|された)|支払(?:い)?金額|支払った(?:金額|費用|額)|(?:いくら|どのくらい|どれくらい)(?:払|支払|請求|課金)/i
 
 function classifyBillingRoute(
   question: string,
@@ -361,7 +372,7 @@ function classifyBillingRoute(
   const asksBillingCharge =
     enChargeOrBill || cjkBillingChargePattern.test(cjkSanitized)
 
-  const zh = chineseIntent(question)
+  const zh = chineseIntent(cjkSanitized)
   if (zh === "payment" || zh === "cost") {
     return { billingRoute: zh, asksBillingPay, asksBillingCharge }
   }
@@ -374,7 +385,7 @@ function classifyBillingRoute(
   ) {
     return { billingRoute: "cost", asksBillingPay, asksBillingCharge }
   }
-  if (enDirectCostKeywords.test(enSanitized) || enChargeOrBill) {
+  if (enDirectCostKeywords.test(enSanitized) || asksBillingCharge) {
     return { billingRoute: "cost", asksBillingPay, asksBillingCharge }
   }
   if (/\b(?:spend(?:ing)?|spent)\b/i.test(enSanitized)) {
@@ -451,14 +462,6 @@ const fastestGrowthPattern =
 const rankCuePattern =
   /\b(?:rank(?:ed|ing)?|sort(?:ed|ing)?|order(?:ed|ing)?|switch|view)\s+by\b|\b(?:what|how)\s+about\s+by\b|^(?:by|now\s+by)\s+|按.{0,12}(?:排序|排名|排行|看|呢|比较)|换按|改为按|(?:増加率|減少率|変化率|増減率|絶対変動|増加額|減少額|現在の費用)(?:順|では|で比較|で並べ替)/i
 
-// Single source of truth for English change/rate stems so level-based
-// currentSpendPattern stays structurally disjoint from every change noun.
-const enIncreaseStem =
-  "increas\\w*|grew|growth|grow(?:s|ing)?|ris(?:e|es|en|ing)|rose|jump\\w*|surg\\w*|spik\\w*|gain\\w*"
-const enDecreaseStem =
-  "decreas\\w*|drop\\w*|declin\\w*|fell|fall\\w*|reduc\\w*|cut\\w*|lower\\w*|shrink\\w*|shrank"
-const enUndirectedStem =
-  "chang\\w*|movement|swing\\w*|shift\\w*|differenc\\w*|delta|varianc\\w*|fluctuat\\w*"
 const enRateStem = "rate|percent\\w*|relative"
 const enNotLevelFollow = `(?!\\s+(?:${enIncreaseStem}|${enDecreaseStem}|${enUndirectedStem}|${enRateStem}|absolute|negative|positive))`
 

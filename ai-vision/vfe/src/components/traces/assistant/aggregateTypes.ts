@@ -222,7 +222,7 @@ function modelMention(question: string, labels: string[]) {
   if (
     !matches.size &&
     explicit &&
-    !/^(?:is|was|has|had|did|are|do|does|with|in|for|by|on|at|the|and|that|whose|which|where|of|as|than|last|this|each|from|or|to|cost(?:s|ing)?|contribut\w*|increas\w*|decreas\w*|drop\w*|fell|rose|declin\w*|mov\w*|shift\w*|swing\w*|swung|chang\w*|drove|grew|spent|spend\w*|usage|tokens?|charg(?:e|es|ed|ing)|bill(?:s|ed|ing)?|pay(?:s|ing)?|paid|calls?|account\w*|most|p95|latency|pricing|prices?|priced|rank\w*|breakdown|volume|comparison|trend|growth|total|overall|absolute|percent(?:age)?|negative|positive|usd|monetary|dollars?|id|driver\w*|needs?|lacks?|missing|generated|makes?|used|uses?|saw|added|would|can|saved|lead\w*)$/.test(
+    !/^(?:is|was|were|has|had|did|are|do|does|isn|aren|wasn|weren|doesn|didn|hasn|hadn|with|in|for|by|on|at|the|and|that|whose|which|where|of|as|than|last|this|each|from|or|to|cost(?:s|ing)?|contribut\w*|increas\w*|decreas\w*|drop\w*|fell|rose|declin\w*|mov\w*|shift\w*|swing\w*|swung|chang\w*|drove|grew|spent|spend\w*|usage|tokens?|charg(?:e|es|ed|ing)|bill(?:s|ed|ing)?|pay(?:s|ing)?|paid|calls?|account\w*|most|p95|latency|pricing|prices?|priced|rank\w*|breakdown|volume|comparison|trend|growth|total|overall|absolute|percent(?:age)?|negative|positive|usd|monetary|dollars?|id|driver\w*|needs?|lacks?|missing|generated|makes?|used|uses?|saw|added|would|can|saved|lead\w*)$/.test(
       explicit
     )
   )

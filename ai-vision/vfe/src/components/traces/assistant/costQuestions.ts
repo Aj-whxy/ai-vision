@@ -192,17 +192,22 @@ export function answerCost(
   })
   const { periods } = result
   const window = result.kind === "window"
-  const refuse = (key: string): AggregateReply => ({
-    topic: "unsupported",
-    supported: false,
-    text: tr(key),
-    followUps: [tr("askTotal"), tr("askCoverage")],
-  })
   // Single authoritative local billing parse shared with Q&A routing;
   // enrich this same parsed intent with the resolved model ID below.
   const baseParsed = parseCostIntent(question, {
     allowBareScenarioFollowUp: previous?.topic === "savings",
     allowModelTokens: true,
+  })
+  const hasDebitFraming =
+    baseParsed.asksBillingCharge || baseParsed.asksBillingPay
+  const refuse = (key: string): AggregateReply => ({
+    topic: "unsupported",
+    supported: false,
+    text:
+      key === "unsupported" && hasDebitFraming
+        ? tr("payment") + " " + tr(key)
+        : tr(key),
+    followUps: [tr("askTotal"), tr("askCoverage")],
   })
   // Trace costs do not establish a payment, even when a total is available.
   if (baseParsed.billingRoute === "payment") {
@@ -238,7 +243,12 @@ export function answerCost(
   const maskedTargetText = parsed.targetText
   if (outOfRange(q))
     return window
-      ? { ...refuse("unsupported"), text: t("traceAssistant.rangeQA.scope") }
+      ? {
+          ...refuse("unsupported"),
+          text:
+            (hasDebitFraming ? tr("payment") + " " : "") +
+            t("traceAssistant.rangeQA.scope"),
+        }
       : refuse("unsupported")
   if (
     unsupportedDimension(q) ||
@@ -262,7 +272,11 @@ export function answerCost(
   if (
     mentioned === null ||
     parsed.scope === "ambiguous" ||
-    (window && parsed.refersPrevious && !previous?.model && !mentioned)
+    (window &&
+      !ranked &&
+      parsed.refersPrevious &&
+      !previous?.model &&
+      !mentioned)
   )
     return refuse("target")
 

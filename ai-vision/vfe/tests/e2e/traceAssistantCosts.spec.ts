@@ -1822,6 +1822,78 @@ test("usage scenarios stay strictly local even with a model selected and excerpt
     await expect(answers.last(), q).toContainText(expected)
     if (extra) await expect(answers.last(), q).toContainText(extra)
   }
+
+  await test.step("Finding 2A & 2B stay strictly local in Q&A with excerpt and in Cost", async () => {
+    const unsupportedNotice = uiText(
+      "en-US",
+      "traceAssistant.costQA.unsupported"
+    )
+    const finding2Cases = [
+      {
+        q: "How much were we charged at the end of this run?",
+        mustInclude: ["USD 1.25", paymentNotice],
+        mustNotInclude: [] as string[],
+      },
+      {
+        q: "这条轨迹扣了多少费？",
+        mustInclude: [paymentNotice, unsupportedNotice],
+        mustNotInclude: ["1.25"],
+      },
+      {
+        q: "这条轨迹扣了多少费?",
+        mustInclude: [paymentNotice, unsupportedNotice],
+        mustNotInclude: ["1.25"],
+      },
+    ] as const
+
+    await panel
+      .getByRole("button", {
+        name: uiText("en-US", "traceAssistant.clear"),
+        exact: true,
+      })
+      .click()
+    await expect(answers).toHaveCount(0)
+    await panel.getByTestId("page-scope").click()
+
+    let stepCount = 0
+    for (const item of finding2Cases) {
+      await askWithExcerpt(item.q)
+      await expect(answers, item.q).toHaveCount(++stepCount)
+      for (const expected of item.mustInclude) {
+        await expect(answers.last(), item.q).toContainText(expected)
+      }
+      for (const forbidden of item.mustNotInclude) {
+        await expect(answers.last(), item.q).not.toContainText(forbidden)
+      }
+      await panel.getByTestId("page-scope").click()
+      await expect(panel.getByTestId("trace-excerpts")).toHaveText(
+        uiText("en-US", "traceAssistant.attach")
+      )
+    }
+
+    await panel.getByTestId("ask-cost").click()
+    await panel
+      .getByRole("button", {
+        name: uiText("en-US", "traceAssistant.clear"),
+        exact: true,
+      })
+      .click()
+    await expect(answers).toHaveCount(0)
+
+    stepCount = 0
+    for (const item of finding2Cases) {
+      await costInput.fill(item.q)
+      await costInput.press("Enter")
+      await expect(answers, item.q).toHaveCount(++stepCount)
+      for (const expected of item.mustInclude) {
+        await expect(answers.last(), item.q).toContainText(expected)
+      }
+      for (const forbidden of item.mustNotInclude) {
+        await expect(answers.last(), item.q).not.toContainText(forbidden)
+      }
+    }
+  })
+
   expect(asks).toEqual([])
   expect(fixture.unexpected).toEqual([])
 })

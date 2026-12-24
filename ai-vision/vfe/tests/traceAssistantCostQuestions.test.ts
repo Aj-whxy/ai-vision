@@ -3669,6 +3669,16 @@ test("round-3 polish (table-driven): costing/unpriced parity, second-conditional
     },
     {
       locale: "en-US" as const,
+      question: "Which model isn't priced?",
+      windowOnly: true,
+    },
+    {
+      locale: "en-US" as const,
+      question: "Which models are not yet priced?",
+      windowOnly: true,
+    },
+    {
+      locale: "en-US" as const,
       question: "What is not priced?",
       windowOnly: false,
     },
@@ -3714,7 +3724,13 @@ test("round-3 polish (table-driven): costing/unpriced parity, second-conditional
     "Which models have unknown errors?",
     "What is missing from the trace?",
     "Why is the config missing?",
+    "Is this tool reasonably priced?",
+    "Why did the monetary validation fail in span 4?",
+    "They charged ahead with the fallback tool",
+    "The worker charged forward after timeout",
     "哪些模型有未知错误？",
+    "网关收了多少条请求？",
+    "被收了多少条请求？",
     "タイムアウトが未設定のモデルは？",
   ]) {
     assert.equal(asksCost(nonCost), false, `non-cost: ${nonCost}`)
@@ -4131,20 +4147,40 @@ test("round-3 polish (table-driven): costing/unpriced parity, second-conditional
     )
   }
 
-  // 4b. P2: ZH debit disclaimer parity
+  // 4b. P2: ZH debit disclaimer & Finding 2B trace-debit parity
   for (const row of [
     {
+      question: "这条轨迹扣了多少费？",
+      expectedRoute: "payment" as const,
+      expectedSupported: false,
+    },
+    {
+      question: "这条轨迹扣了多少费?",
+      expectedRoute: "payment" as const,
+      expectedSupported: false,
+    },
+    {
+      question: "扣了多少费？",
+      expectedRoute: "payment" as const,
+      expectedSupported: false,
+    },
+    {
       question: "扣了多少费用？",
-      expectedRoute: "cost" as const,
-      expectedSupported: true,
+      expectedRoute: "payment" as const,
+      expectedSupported: false,
     },
     {
       question: "被扣了多少费用？",
+      expectedRoute: "payment" as const,
+      expectedSupported: false,
+    },
+    {
+      question: "收了多少费用？",
       expectedRoute: "cost" as const,
       expectedSupported: true,
     },
     {
-      question: "收了多少费用？",
+      question: "收了多少费？",
       expectedRoute: "cost" as const,
       expectedSupported: true,
     },
@@ -4165,16 +4201,100 @@ test("round-3 polish (table-driven): costing/unpriced parity, second-conditional
     assert.equal(parsed.asksBillingCharge, true, row.question)
     assert.equal(asksCost(row.question), true, row.question)
 
-    const reply = traceConvs["zh-CN"].ask(row.question)
-    assert.equal(reply.supported, row.expectedSupported, row.question)
-    assert.ok(
-      reply.text.includes(traceConvs["zh-CN"].prompt.payment),
-      `debit disclaimer missing for ${row.question}: ${reply.text}`
-    )
-    if (row.expectedSupported) {
-      assert.match(reply.text, /USD 1\.25/, row.question)
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      const reply = traceConvs[locale].ask(row.question)
+      assert.equal(reply.supported, row.expectedSupported, row.question)
+      assert.ok(
+        reply.text.includes(traceConvs[locale].prompt.payment),
+        `debit disclaimer missing (${locale}) for ${row.question}: ${reply.text}`
+      )
+      if (row.expectedSupported) {
+        assert.match(reply.text, /USD 1\.25/, row.question)
+      } else {
+        assert.doesNotMatch(reply.text, /1\.25/, row.question)
+      }
     }
   }
+
+  // 4c. Finding 2A: time/rate/target prepositions after "charged" preserve billing evidence
+  for (const row of [
+    {
+      question: "How much were we charged at the end of this run?",
+      traceSupported: true,
+      traceAmountRe: /USD 1\.25/,
+      windowSupported: true,
+      windowAmountRe: /USD 266\.00/,
+    },
+    {
+      question: "Were we charged at all?",
+      traceSupported: true,
+      traceAmountRe: /USD 1\.25/,
+      windowSupported: true,
+      windowAmountRe: /USD 266\.00/,
+    },
+    {
+      question: "How much were we charged at $0.01 per token?",
+      traceSupported: false,
+      windowSupported: false,
+    },
+    {
+      question: "How much was charged into our monthly quota?",
+      traceSupported: false,
+      windowSupported: false,
+    },
+    {
+      question: "How much were we charged yesterday?",
+      traceSupported: false,
+      windowSupported: false,
+    },
+  ]) {
+    const parsed = parseCostIntent(row.question, { allowModelTokens: true })
+    assert.equal(parsed.billingRoute, "cost", row.question)
+    assert.equal(parsed.routesToCost, true, row.question)
+    assert.equal(parsed.asksBillingCharge, true, row.question)
+    assert.equal(asksCost(row.question), true, row.question)
+
+    const traceReply = traceConvs["en-US"].ask(row.question)
+    assert.equal(traceReply.supported, row.traceSupported, row.question)
+    assert.ok(
+      traceReply.text.includes(traceConvs["en-US"].prompt.payment),
+      `trace debit notice missing for ${row.question}: ${traceReply.text}`
+    )
+    if (row.traceAmountRe) {
+      assert.match(traceReply.text, row.traceAmountRe, row.question)
+    }
+
+    const winReply = winConvs["en-US"].ask(row.question)
+    assert.equal(winReply.supported, row.windowSupported, row.question)
+    assert.ok(
+      winReply.text.includes(winConvs["en-US"].prompt.payment),
+      `window debit notice missing for ${row.question}: ${winReply.text}`
+    )
+    if (row.windowAmountRe) {
+      assert.match(winReply.text, row.windowAmountRe, row.question)
+    }
+  }
+
+  // 4d. Turn-1 "it" with explicit ranked target resolves ranked model instead of refusing
+  const rankedItTurn1Question =
+    "If we increase usage by 20% for the model with the highest total spend growth percentage, what will it cost?"
+  for (const prev of [undefined, prevModelA]) {
+    const reply = winConvs["en-US"].ask(rankedItTurn1Question, prev)
+    assert.equal(reply.supported, true, rankedItTurn1Question)
+    assert.equal(reply.topic, "savings", rankedItTurn1Question)
+    assert.equal(reply.model, "model-a", rankedItTurn1Question)
+    assert.deepEqual(
+      reply.chart?.rows.map((r) => r.value),
+      [6, 7.2],
+      rankedItTurn1Question
+    )
+    assert.match(reply.text, /USD 7\.20/, rankedItTurn1Question)
+  }
+  assert.equal(
+    winConvs["en-US"].ask("What if we increase its usage by 20%?", undefined)
+      .supported,
+    false
+  )
 
   // 5. P2: Ambiguous percentage ranking offers percentage choices, not monetary choices
   for (const row of [
