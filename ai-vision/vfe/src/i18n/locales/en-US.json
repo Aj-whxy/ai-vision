@@ -5273,6 +5273,11 @@
       "usagePremiseUnverified": "The stated usage change cannot be verified from cost totals alone.",
       "tiedTarget": "Multiple models are tied for that ranking ({{models}}). Choose one model to estimate the usage scenario.",
       "ambiguousRank": "Specify which ranking criterion you want to compare.",
+      "percentageRankChoices": {
+        "increase": "Percentage increase",
+        "decrease": "Percentage decrease",
+        "absolute": "Percentage change"
+      },
       "total": "{{scope}} · {{name}} was {{amount}}.",
       "amounts": "Total spend",
       "change": "{{name}} went from {{before}} to {{after}}, a change of {{delta}}.",

@@ -3516,3 +3516,742 @@ test("round-2 audit regressions (table-driven): hypotheticals with 'change', ZH/
     assert.equal(reply.rankDirection, expectedGrowthDir, question)
   }
 })
+
+test("round-3 polish (table-driven): costing/unpriced parity, second-conditional scenarios, dollar direction, billing guards, ZH debit parity, and percentage clarification choices", async () => {
+  const { costCoverage } = usage("1.25", 1)
+  const trace = await analyzeCosts(
+    { kind: "trace", evidence: { coverage: costCoverage, total: "1.25" } },
+    new AbortController().signal,
+    () => assert.fail("trace analysis must stay local")
+  )
+  const { costCoverage: partialTraceCoverage } = usage("0", 1, 1)
+  const partialTrace = await analyzeCosts(
+    {
+      kind: "trace",
+      evidence: { coverage: partialTraceCoverage, total: null },
+    },
+    new AbortController().signal,
+    () => assert.fail("trace analysis must stay local")
+  )
+  const sixModels = await customWindow(
+    [
+      { value: "model-a", amount: "2", calls: 2 },
+      { value: "model-b", amount: "80", calls: 8 },
+      { value: "model-c", amount: "100", calls: 10 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ],
+    [
+      { value: "model-a", amount: "6", calls: 6 },
+      { value: "model-b", amount: "100", calls: 10 },
+      { value: "model-c", amount: "40", calls: 4 },
+      { value: "model-d", amount: "50", calls: 5 },
+      { value: "model-s", amount: "60", calls: 6 },
+      { value: "model-e", amount: "10", calls: 1 },
+    ]
+  )
+  const partialWindow = await customWindow(
+    [{ value: "model-a", amount: "10", calls: 1 }],
+    [
+      { value: "model-a", amount: "10", calls: 1 },
+      { value: "private-gap", amount: "0", calls: 2, unknown: 2 },
+    ]
+  )
+  // Asymmetric window where model-d (+80) has larger magnitude than model-c (-60)
+  const asymmetricWindow = await customWindow(
+    [
+      { value: "model-a", amount: "10", calls: 1 },
+      { value: "model-c", amount: "100", calls: 10 },
+    ],
+    [
+      { value: "model-a", amount: "20", calls: 2 },
+      { value: "model-c", amount: "40", calls: 4 },
+      { value: "model-d", amount: "80", calls: 8 },
+    ]
+  )
+
+  const traceConvs = {
+    "en-US": await conversation(trace, "en-US"),
+    "zh-CN": await conversation(trace, "zh-CN"),
+    "ja-JP": await conversation(trace, "ja-JP"),
+  }
+  const partialTraceEn = await conversation(partialTrace, "en-US")
+  const winConvs = {
+    "en-US": await conversation(sixModels, "en-US"),
+    "zh-CN": await conversation(sixModels, "zh-CN"),
+    "ja-JP": await conversation(sixModels, "ja-JP"),
+  }
+  const partialWinConvs = {
+    "en-US": await conversation(partialWindow, "en-US"),
+    "zh-CN": await conversation(partialWindow, "zh-CN"),
+    "ja-JP": await conversation(partialWindow, "ja-JP"),
+  }
+  const asymConvs = {
+    "en-US": await conversation(asymmetricWindow, "en-US"),
+    "zh-CN": await conversation(asymmetricWindow, "zh-CN"),
+    "ja-JP": await conversation(asymmetricWindow, "ja-JP"),
+  }
+
+  // 1a. P1: "costing" stays local (asksCost: true) and answers total spend
+  for (const row of [
+    {
+      target: "trace" as const,
+      question: "How much is this trace costing us?",
+      expectedModel: undefined,
+      expectedAmount: /USD 1\.25/,
+    },
+    {
+      target: "trace" as const,
+      question: "What is this trace costing us?",
+      expectedModel: undefined,
+      expectedAmount: /USD 1\.25/,
+    },
+    {
+      target: "window" as const,
+      question: "How much is model-a costing?",
+      expectedModel: "model-a",
+      expectedAmount: /USD 6\.00/,
+    },
+    {
+      target: "window" as const,
+      question: "What is model-c costing us?",
+      expectedModel: "model-c",
+      expectedAmount: /USD 40\.00/,
+    },
+  ]) {
+    const parsed = parseCostIntent(row.question, { allowModelTokens: true })
+    assert.equal(parsed.billingRoute, "cost", row.question)
+    assert.equal(parsed.routesToCost, true, row.question)
+    assert.equal(parsed.asksBillingCharge, false, row.question)
+    assert.equal(parsed.measure, "total_spend", row.question)
+    assert.equal(asksCost(row.question), true, row.question)
+
+    const conv =
+      row.target === "trace" ? traceConvs["en-US"] : winConvs["en-US"]
+    const reply = conv.ask(row.question)
+    assert.equal(reply.supported, true, row.question)
+    assert.equal(reply.topic, "total", row.question)
+    assert.equal(reply.model, row.expectedModel, row.question)
+    assert.match(reply.text, row.expectedAmount, row.question)
+  }
+
+  // 1b. P1: unpriced / not priced / un-priced / missing pricing keep Q&A and Cost aligned
+  for (const row of [
+    {
+      locale: "en-US" as const,
+      question: "Which models are not priced?",
+      windowOnly: true,
+    },
+    {
+      locale: "en-US" as const,
+      question: "Which models are un-priced?",
+      windowOnly: true,
+    },
+    {
+      locale: "en-US" as const,
+      question: "Which models are unpriced?",
+      windowOnly: true,
+    },
+    {
+      locale: "en-US" as const,
+      question: "Which models have missing pricing?",
+      windowOnly: true,
+    },
+    {
+      locale: "en-US" as const,
+      question: "Are any models not priced?",
+      windowOnly: true,
+    },
+    {
+      locale: "en-US" as const,
+      question: "Which models aren't priced?",
+      windowOnly: true,
+    },
+    {
+      locale: "en-US" as const,
+      question: "What is not priced?",
+      windowOnly: false,
+    },
+    {
+      locale: "zh-CN" as const,
+      question: "哪些模型还没计价？",
+      windowOnly: true,
+    },
+    {
+      locale: "zh-CN" as const,
+      question: "哪些模型没有定价？",
+      windowOnly: true,
+    },
+    {
+      locale: "ja-JP" as const,
+      question: "価格が未設定のモデルは？",
+      windowOnly: true,
+    },
+    {
+      locale: "ja-JP" as const,
+      question: "未計上のモデルは？",
+      windowOnly: true,
+    },
+  ]) {
+    const parsed = parseCostIntent(row.question, { allowModelTokens: true })
+    assert.equal(parsed.routesToCost, true, row.question)
+    assert.equal(parsed.gaps, true, row.question)
+    assert.equal(parsed.measure, "gaps", row.question)
+    assert.equal(asksCost(row.question), true, row.question)
+
+    const winReply = partialWinConvs[row.locale].ask(row.question)
+    assert.equal(winReply.supported, true, row.question)
+    assert.equal(winReply.topic, "gaps", row.question)
+    assert.match(winReply.text, /private-gap/, row.question)
+
+    if (!row.windowOnly) {
+      const traceReply = partialTraceEn.ask(row.question)
+      assert.equal(traceReply.supported, true, `trace: ${row.question}`)
+      assert.equal(traceReply.topic, "gaps", `trace: ${row.question}`)
+    }
+  }
+  for (const nonCost of [
+    "Which models have unknown errors?",
+    "What is missing from the trace?",
+    "Why is the config missing?",
+    "哪些模型有未知错误？",
+    "タイムアウトが未設定のモデルは？",
+  ]) {
+    assert.equal(asksCost(nonCost), false, `non-cost: ${nonCost}`)
+  }
+
+  // 2a. P2: Second-conditional / past-subjunctive hypothetical usage scenarios
+  for (const row of [
+    {
+      question:
+        "If model-c usage increased by 20%, what would the total cost be?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 48],
+      amountRe: /USD 48\.00/,
+    },
+    {
+      question: "Suppose model-c usage dropped by 20%; what would it cost?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 32],
+      amountRe: /USD 32\.00/,
+    },
+    {
+      question: "What if we reduced model-c usage by 20%?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 32],
+      amountRe: /USD 32\.00/,
+    },
+    {
+      question: "What if we increased model-c usage by 20%?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 48],
+      amountRe: /USD 48\.00/,
+    },
+    {
+      question: "If usage rose by 20%, how much would we pay?",
+      scope: "implicit" as CostScope,
+      model: undefined,
+      chartValues: [266, 319.2],
+      amountRe: /USD 319\.20/,
+    },
+    {
+      question: "What if we reduced usage to 20% of baseline?",
+      scope: "implicit" as CostScope,
+      model: undefined,
+      chartValues: [266, 53.2],
+      amountRe: /USD 53\.20/,
+    },
+    {
+      question: "If model-c usage increased by 20%?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 48],
+      amountRe: /USD 48\.00/,
+    },
+    {
+      question: "What if we trimmed model-c usage by 20%?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 32],
+      amountRe: /USD 32\.00/,
+    },
+    {
+      question: "What if we lowered model-c usage by 20%?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 32],
+      amountRe: /USD 32\.00/,
+    },
+    {
+      question: "What if we decreased model-c usage by 20%?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 32],
+      amountRe: /USD 32\.00/,
+    },
+    {
+      question: "What if we scaled down model-c usage by 20%?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 32],
+      amountRe: /USD 32\.00/,
+    },
+    {
+      question: "What if we scaled model-c usage down by 20%?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 32],
+      amountRe: /USD 32\.00/,
+    },
+    {
+      question: "If model-c usage fell by 20%, what would it cost?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 32],
+      amountRe: /USD 32\.00/,
+    },
+    {
+      question: "If model-c usage shrank by 20%, what would it cost?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 32],
+      amountRe: /USD 32\.00/,
+    },
+    {
+      question: "If model-c usage went down by 20%, what would it cost?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 32],
+      amountRe: /USD 32\.00/,
+    },
+    {
+      question: "What if we raised model-c usage by 20%?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 48],
+      amountRe: /USD 48\.00/,
+    },
+    {
+      question: "What if we boosted model-c usage by 20%?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 48],
+      amountRe: /USD 48\.00/,
+    },
+    {
+      question: "What if we scaled up model-c usage by 20%?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 48],
+      amountRe: /USD 48\.00/,
+    },
+    {
+      question: "If model-c usage grew by 20%, what would it cost?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 48],
+      amountRe: /USD 48\.00/,
+    },
+    {
+      question: "If model-c usage went up by 20%, what would it cost?",
+      scope: "named_model" as CostScope,
+      model: "model-c" as string | undefined,
+      chartValues: [40, 48],
+      amountRe: /USD 48\.00/,
+    },
+  ]) {
+    const parsed = parseCostIntent(row.question, { allowModelTokens: true })
+    assert.equal(parsed.routesToCost, true, row.question)
+    assert.equal(parsed.usageMode, "hypothetical", row.question)
+    assert.equal(parsed.measure, "usage_scenario", row.question)
+    assert.equal(parsed.scope, row.scope, row.question)
+    assert.equal(asksCost(row.question), true, row.question)
+
+    const reply = winConvs["en-US"].ask(row.question)
+    assert.equal(reply.supported, true, row.question)
+    assert.equal(reply.topic, "savings", row.question)
+    assert.equal(reply.model, row.model, row.question)
+    assert.deepEqual(
+      reply.chart?.rows.map((r) => r.value),
+      row.chartValues,
+      row.question
+    )
+    assert.match(reply.text, row.amountRe, row.question)
+  }
+
+  // Non-% past-subjunctive hypotheticals stay local and fail closed cleanly
+  for (const q of [
+    "If model-c usage doubled, what would it cost?",
+    "If we halved model-c usage, what would it cost?",
+  ]) {
+    const parsed = parseCostIntent(q, { allowModelTokens: true })
+    assert.equal(parsed.routesToCost, true, q)
+    assert.equal(parsed.usageMode, "hypothetical", q)
+    assert.equal(asksCost(q), true, q)
+    const reply = winConvs["en-US"].ask(q)
+    assert.equal(reply.supported, false, q)
+    assert.equal(reply.chart, undefined, q)
+  }
+
+  // 2b. CRITICAL GUARD: Finding 4 observed declarative premises stay observed (EN/ZH/JA)
+  for (const [locale, question, unverifiedRe] of [
+    [
+      "en-US",
+      "We saw model-c usage rise by 20%. What is the actual cost change?",
+      /cannot be verified from cost totals alone/i,
+    ],
+    [
+      "en-US",
+      "We observed model-c usage rising by 20%. What was the actual total spend change?",
+      /cannot be verified from cost totals alone/i,
+    ],
+    [
+      "en-US",
+      "Model-c usage grew by 20%; how did its total cost actually change?",
+      /cannot be verified from cost totals alone/i,
+    ],
+    [
+      "en-US",
+      "Model-c usage increased by 20%; what was the actual spend change?",
+      /cannot be verified from cost totals alone/i,
+    ],
+    [
+      "en-US",
+      "If model-c usage increased by 20%, what was the actual cost change?",
+      /cannot be verified from cost totals alone/i,
+    ],
+    [
+      "zh-CN",
+      "我们观察到 model-c 用量上涨了 20%，实际总费用变化是多少？",
+      /无法核实所述的用量变化/,
+    ],
+    [
+      "zh-CN",
+      "model-c 用量增长了 20%，实际总费用变化是多少？",
+      /无法核实所述的用量变化/,
+    ],
+    [
+      "ja-JP",
+      "model-c の利用量が 20% 増えたのを観測しました。実際の合計費用の変化は？",
+      /利用量の変化を確認できません/,
+    ],
+    [
+      "ja-JP",
+      "model-c の利用量が 20% 増加しました。実際の費用変化は？",
+      /利用量の変化を確認できません/,
+    ],
+  ] as const) {
+    const parsed = parseCostIntent(question, { allowModelTokens: true })
+    assert.equal(parsed.routesToCost, true, question)
+    assert.equal(parsed.usageMode, "observed_premise", question)
+    assert.equal(parsed.measure, "spend_change", question)
+    assert.equal(parsed.scope, "named_model", question)
+    assert.equal(asksCost(question), true, question)
+
+    const reply = winConvs[locale].ask(question)
+    assert.equal(reply.supported, true, question)
+    assert.equal(reply.topic, "change", question)
+    assert.equal(reply.model, "model-c", question)
+    assert.deepEqual(
+      reply.chart?.rows.map((r) => r.value),
+      [100, 40],
+      question
+    )
+    assert.match(reply.text, unverifiedRe, question)
+    assert.doesNotMatch(reply.text, /USD 48\.00/, question)
+  }
+
+  // 2c. CRITICAL GUARD: Hypotheticals containing past-tense relative clauses
+  const prevModelA = winConvs["en-US"].ask("How much did model-a cost?")
+  for (const row of [
+    {
+      question:
+        "If the model whose spend dropped the most reduces usage by 10%, what would it cost?",
+      expectedModel: "model-c",
+      chartValues: [40, 36],
+    },
+    {
+      question:
+        "If the model whose spend dropped the most reduced usage by 10%, what would it cost?",
+      expectedModel: "model-c",
+      chartValues: [40, 36],
+    },
+    {
+      question:
+        "If the model whose spend increased the most reduces usage by 10%, what would it cost?",
+      expectedModel: "model-d",
+      chartValues: [50, 45],
+    },
+    {
+      question:
+        "If the model whose spend dropped the most reduces its usage by 10%?",
+      expectedModel: "model-c",
+      chartValues: [40, 36],
+    },
+  ]) {
+    const parsed = parseCostIntent(row.question, { allowModelTokens: true })
+    assert.equal(parsed.routesToCost, true, row.question)
+    assert.equal(parsed.usageMode, "hypothetical", row.question)
+    assert.equal(parsed.scope, "ranked_model", row.question)
+
+    const reply = winConvs["en-US"].ask(row.question, prevModelA)
+    assert.equal(reply.supported, true, row.question)
+    assert.equal(reply.topic, "savings", row.question)
+    assert.equal(reply.model, row.expectedModel, row.question)
+    assert.deepEqual(
+      reply.chart?.rows.map((r) => r.value),
+      row.chartValues,
+      row.question
+    )
+  }
+  const twoPctRel =
+    "If the model whose spend dropped 20% reduces usage by 10%, what would it cost?"
+  const parsedTwoPct = parseCostIntent(twoPctRel, { allowModelTokens: true })
+  assert.equal(parsedTwoPct.routesToCost, true, twoPctRel)
+  assert.equal(parsedTwoPct.usageMode, "hypothetical", twoPctRel)
+  assert.equal(winConvs["en-US"].ask(twoPctRel).supported, false, twoPctRel)
+
+  // 3. P2: Finding 5 negative/positive dollar & monetary change direction
+  for (const row of [
+    {
+      locale: "en-US" as const,
+      question: "Which model had the largest negative dollar change?",
+      direction: "decrease" as ChangeDirection,
+      rankMode: "decrease" as const,
+      model: "model-c",
+      amountRe: /model-c.*USD 60\.00/,
+    },
+    {
+      locale: "en-US" as const,
+      question: "Which model had the largest positive dollar change?",
+      direction: "increase" as ChangeDirection,
+      rankMode: "increase" as const,
+      model: "model-d",
+      amountRe: /model-d.*USD 80\.00/,
+    },
+    {
+      locale: "en-US" as const,
+      question: "Which model had the largest negative monetary change?",
+      direction: "decrease" as ChangeDirection,
+      rankMode: "decrease" as const,
+      model: "model-c",
+      amountRe: /model-c.*USD 60\.00/,
+    },
+    {
+      locale: "en-US" as const,
+      question: "Which model had the largest positive USD change?",
+      direction: "increase" as ChangeDirection,
+      rankMode: "increase" as const,
+      model: "model-d",
+      amountRe: /model-d.*USD 80\.00/,
+    },
+    {
+      locale: "en-US" as const,
+      question: "Which model had the largest negative EUR change?",
+      direction: "decrease" as ChangeDirection,
+      rankMode: "decrease" as const,
+      model: "model-c",
+      amountRe: /model-c.*USD 60\.00/,
+    },
+    {
+      locale: "zh-CN" as const,
+      question: "哪个模型负美元变化最大？",
+      direction: "decrease" as ChangeDirection,
+      rankMode: "decrease" as const,
+      model: "model-c",
+      amountRe: /model-c.*USD 60\.00/,
+    },
+    {
+      locale: "zh-CN" as const,
+      question: "哪个模型正费用变化最大？",
+      direction: "increase" as ChangeDirection,
+      rankMode: "increase" as const,
+      model: "model-d",
+      amountRe: /model-d.*USD 80\.00/,
+    },
+    {
+      locale: "ja-JP" as const,
+      question: "マイナスの費用変化が最大のモデルは？",
+      direction: "decrease" as ChangeDirection,
+      rankMode: "decrease" as const,
+      model: "model-c",
+      amountRe: /model-c.*USD 60\.00/,
+    },
+    {
+      locale: "ja-JP" as const,
+      question: "プラスの費用変化が最大のモデルは？",
+      direction: "increase" as ChangeDirection,
+      rankMode: "increase" as const,
+      model: "model-d",
+      amountRe: /model-d.*USD 80\.00/,
+    },
+  ]) {
+    const parsed = parseCostIntent(row.question, { allowModelTokens: true })
+    assert.equal(parsed.routesToCost, true, row.question)
+    assert.equal(parsed.direction, row.direction, row.question)
+    assert.equal(parsed.basis, "monetary", row.question)
+    assert.deepEqual(parsed.ranking, { mode: row.rankMode }, row.question)
+    assert.equal(asksCost(row.question), true, row.question)
+
+    const reply = asymConvs[row.locale].ask(row.question)
+    assert.equal(reply.supported, true, row.question)
+    assert.equal(reply.rankMode, row.rankMode, row.question)
+    assert.equal(reply.model, row.model, row.question)
+    assert.match(reply.text, row.amountRe, row.question)
+  }
+
+  // 4a. P2: Finding 2 false-positive controls stay outside Cost
+  for (const question of [
+    "Why did billing fail?",
+    "Why did the billing check fail?",
+    "Why did payment fail?",
+    "billing service failed",
+    "billing is failing",
+    "Is this free of charge?",
+    "the endpoint is free of charge",
+    "扣费接口为什么报错了？",
+  ]) {
+    const parsed = parseCostIntent(question, { allowModelTokens: true })
+    assert.equal(parsed.billingRoute, "unknown", question)
+    assert.equal(parsed.routesToCost, false, question)
+    assert.equal(parsed.asksBillingCharge, false, question)
+    assert.equal(asksCost(question), false, question)
+
+    const traceReply = traceConvs["en-US"].ask(question)
+    assert.equal(traceReply.supported, false, `trace: ${question}`)
+    assert.doesNotMatch(traceReply.text, /1\.25/, `trace amount: ${question}`)
+    assert.equal(
+      winConvs["en-US"].ask(question, prevModelA).supported,
+      false,
+      `window: ${question}`
+    )
+  }
+
+  // 4b. P2: ZH debit disclaimer parity
+  for (const row of [
+    {
+      question: "扣了多少费用？",
+      expectedRoute: "cost" as const,
+      expectedSupported: true,
+    },
+    {
+      question: "被扣了多少费用？",
+      expectedRoute: "cost" as const,
+      expectedSupported: true,
+    },
+    {
+      question: "收了多少费用？",
+      expectedRoute: "cost" as const,
+      expectedSupported: true,
+    },
+    {
+      question: "扣费多少？",
+      expectedRoute: "payment" as const,
+      expectedSupported: false,
+    },
+    {
+      question: "扣了多少钱？",
+      expectedRoute: "payment" as const,
+      expectedSupported: false,
+    },
+  ]) {
+    const parsed = parseCostIntent(row.question, { allowModelTokens: true })
+    assert.equal(parsed.billingRoute, row.expectedRoute, row.question)
+    assert.equal(parsed.routesToCost, true, row.question)
+    assert.equal(parsed.asksBillingCharge, true, row.question)
+    assert.equal(asksCost(row.question), true, row.question)
+
+    const reply = traceConvs["zh-CN"].ask(row.question)
+    assert.equal(reply.supported, row.expectedSupported, row.question)
+    assert.ok(
+      reply.text.includes(traceConvs["zh-CN"].prompt.payment),
+      `debit disclaimer missing for ${row.question}: ${reply.text}`
+    )
+    if (row.expectedSupported) {
+      assert.match(reply.text, /USD 1\.25/, row.question)
+    }
+  }
+
+  // 5. P2: Ambiguous percentage ranking offers percentage choices, not monetary choices
+  for (const row of [
+    {
+      locale: "en-US" as const,
+      question: "Which model had the largest percentage increase or decrease?",
+      expectedLabels: [
+        "Percentage increase",
+        "Percentage decrease",
+        "Percentage change",
+      ],
+    },
+    {
+      locale: "zh-CN" as const,
+      question: "哪个模型的费用百分比增长还是下降最多？",
+      expectedLabels: ["百分比增长", "百分比下降", "百分比变化"],
+    },
+    {
+      locale: "ja-JP" as const,
+      question: "費用の増加率または減少率が最も大きいモデルは？",
+      expectedLabels: ["増加率", "減少率", "変化率"],
+    },
+  ]) {
+    const parsed = parseCostIntent(row.question, { allowModelTokens: true })
+    assert.equal(parsed.ambiguousRanking, true, row.question)
+    assert.equal(parsed.hasRelative, true, row.question)
+    assert.equal(parsed.hasCurrentSpend, false, row.question)
+    assert.equal(parsed.basis, "percentage", row.question)
+
+    const conv = winConvs[row.locale]
+    const reply = conv.ask(row.question)
+    assert.equal(reply.supported, false, row.question)
+    assert.deepEqual(
+      reply.choices?.map((c) => c.label),
+      row.expectedLabels,
+      row.question
+    )
+
+    const expectedDirections = [
+      { dir: "increase", model: "model-a" },
+      { dir: "decrease", model: "model-c" },
+      { dir: "absolute", model: "model-a" },
+    ] as const
+    for (let i = 0; i < expectedDirections.length; i++) {
+      const choice = reply.choices![i]
+      const resolved = conv.ask(choice.question, undefined)
+      assert.equal(resolved.supported, true, `${row.locale}: ${choice.label}`)
+      assert.equal(
+        resolved.rankMode,
+        "growth",
+        `${row.locale}: ${choice.label}`
+      )
+      assert.equal(
+        resolved.rankDirection,
+        expectedDirections[i].dir,
+        `${row.locale}: ${choice.label}`
+      )
+      assert.equal(
+        resolved.model,
+        expectedDirections[i].model,
+        `${row.locale}: ${choice.label}`
+      )
+    }
+  }
+  const monetaryAmbiguous = winConvs["en-US"].ask(
+    "Which model had the largest cost increase or decrease?"
+  )
+  assert.deepEqual(
+    monetaryAmbiguous.choices?.map((c) => c.label),
+    ["Increase", "Decrease", "Absolute movement"]
+  )
+
+  // 6. P3: Shared nonModelHyphenated keeps "all-models" from failing as an unknown model ID
+  const allModelsHyphen = winConvs["en-US"].ask(
+    "How much did we spend on all-models?"
+  )
+  assert.equal(allModelsHyphen.supported, true)
+  assert.equal(allModelsHyphen.topic, "total")
+  assert.match(allModelsHyphen.text, /USD 266\.00/)
+})

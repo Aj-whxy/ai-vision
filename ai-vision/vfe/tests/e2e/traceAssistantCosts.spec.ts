@@ -608,59 +608,74 @@ const tokenQuestions = [
   ...combinedTokenQuestions,
 ]
 
+const localChargeChunks = [
+  chargeQuestions.slice(0, 9),
+  [...chargeQuestions.slice(9), "20 元，是从账户余额扣的吗？"],
+]
+
 for (const pricing of [true, false]) {
   const access = pricing ? "with" : "without"
-  for (const question of [...chargeQuestions, "20 元，是从账户余额扣的吗？"]) {
-    test(`local charge ${access} pricing access: ${question}`, async ({
+  for (const [chunkIndex, questions] of localChargeChunks.entries()) {
+    test(`local charge ${access} pricing access (${chunkIndex + 1}/${localChargeChunks.length})`, async ({
       page,
     }) => {
       const { fixture, panel, asks, askWithExcerpt } = await traceCostAssistant(
         page,
         pricing
       )
-      await askWithExcerpt(question)
-      const answer = panel.getByTestId("aggregate-answer")
-      await expect(answer).toContainText(
-        uiText("en-US", "traceAssistant.costQA.unsupported")
-      )
-      if (question === "账户余额扣了多少输入输出 Token 费？") {
-        await expect(answer).toContainText(
-          uiText("en-US", "traceAssistant.costQA.payment")
-        )
-        await expect(answer).not.toContainText("1.25")
-        await panel
-          .getByTestId("aggregate-prompts")
-          .getByRole("button")
-          .first()
-          .click()
-        await expect(answer.last()).toContainText("USD 1.25")
+      const turns = panel.getByTestId("aggregate-turn")
+      const answers = panel.getByTestId("aggregate-answer")
+      let count = 0
+      for (const question of questions) {
+        const expectedCount = ++count
+        const hasFollowUp = question === "账户余额扣了多少输入输出 Token 费？"
+        const expectedFollowUpCount = hasFollowUp ? ++count : expectedCount
+        await test.step(question, async () => {
+          await askWithExcerpt(question)
+          await expect(answers, question).toHaveCount(expectedCount)
+          await expect(turns.last(), question).toContainText(question)
+          const latest = answers.last()
+          await expect(latest).toContainText(
+            uiText("en-US", "traceAssistant.costQA.unsupported")
+          )
+          if (hasFollowUp) {
+            await expect(latest).toContainText(
+              uiText("en-US", "traceAssistant.costQA.payment")
+            )
+            await expect(latest).not.toContainText("1.25")
+            await panel
+              .getByTestId("aggregate-prompts")
+              .getByRole("button")
+              .first()
+              .click()
+            await expect(answers, question).toHaveCount(expectedFollowUpCount)
+            await expect(answers.last()).toContainText("USD 1.25")
+          }
+          await panel.getByTestId("page-scope").click()
+          await expect(panel.getByTestId("trace-excerpts")).toHaveText(
+            uiText("en-US", "traceAssistant.attach")
+          )
+          expect(asks).toEqual([])
+          expect(fixture.unexpected).toEqual([])
+        })
       }
-      await panel.getByTestId("page-scope").click()
-      await expect(panel.getByTestId("trace-excerpts")).toHaveText(
-        uiText("en-US", "traceAssistant.attach")
-      )
-      expect(asks).toEqual([])
-      expect(fixture.unexpected).toEqual([])
     })
   }
 
-  for (const question of tokenQuestions) {
-    test(`ordinary Ask ${access} pricing access: ${question}`, async ({
-      page,
-    }) => {
-      const { fixture, composer, asks } = await traceCostAssistant(
-        page,
-        pricing
-      )
-      await composer.fill(question)
-      await composer.press("Enter")
-      await expect.poll(() => asks.length).toBe(1)
-      await expect(composer).toBeEditable()
-      expect(asks).toMatchObject([{ question }])
-      expect(asks[0]).not.toHaveProperty("excerpts")
-      expect(fixture.unexpected).toEqual([])
-    })
-  }
+  test(`ordinary Ask ${access} pricing access`, async ({ page }) => {
+    const { fixture, composer, asks } = await traceCostAssistant(page, pricing)
+    for (const [index, question] of tokenQuestions.entries()) {
+      await test.step(question, async () => {
+        await composer.fill(question)
+        await composer.press("Enter")
+        await expect.poll(() => asks.length).toBe(index + 1)
+        await expect(composer).toBeEditable()
+        expect(asks[index]).toMatchObject({ question })
+        expect(asks[index]).not.toHaveProperty("excerpts")
+        expect(fixture.unexpected).toEqual([])
+      })
+    }
+  })
 }
 
 async function mockCalendarMetrics(page: Page, queries: URLSearchParams[]) {
@@ -1215,10 +1230,10 @@ function customWindowMetrics(
   }
 }
 
-test("rank-by dropdown, chat direction sync (>5 models), combined scenarios, historical premise checks, and usage scenarios", async ({
+test("rank-by dropdown, chat direction sync (>5 models), combined scenarios, historical premise checks, guardrails, and empty directional growth", async ({
   page,
 }, info) => {
-  const { panel, open, result, fixture } = await setup(page)
+  const { panel, open, result, queries, fixture } = await setup(page, "manage")
   // 6 comparable models (so model-c is 6th in signed growth) + 1 zero-baseline model-d.
   const previousItems: CustomModelItem[] = [
     { value: "model-a", amount: "2", calls: 2 },
@@ -1237,19 +1252,31 @@ test("rank-by dropdown, chat direction sync (>5 models), combined scenarios, his
     { value: "model-c", amount: "40", calls: 4 },
     { value: "model-d", amount: "50", calls: 5 },
   ]
+  let loader: (current: boolean) => unknown = (current) =>
+    customWindowMetrics(current, current ? currentItems : previousItems)
   await page.route("**/spaces/space-a/signoz/traces/metrics?*", (route) => {
     const query = new URL(route.request().url()).searchParams
+    queries.push(query)
     const current = Number(query.get("from")) === start
     return route.fulfill({
       json: {
         code: 0,
-        data: customWindowMetrics(
-          current,
-          current ? currentItems : previousItems
-        ),
+        data: loader(current),
       },
     })
   })
+  const refreshWith = async (next: (current: boolean) => unknown) => {
+    loader = next
+    const before = queries.length
+    await result
+      .getByTestId("cost-guidance")
+      .getByRole("button", {
+        name: uiText("en-US", "assistantPricing.refresh"),
+      })
+      .click()
+    await expect.poll(() => queries.length).toBe(before + 2)
+    await expect(panel.getByTestId("aggregate-turn")).toHaveCount(0)
+  }
   await open.click()
   const select = result.getByTestId("cost-rank-mode")
   await expect(select).toHaveValue("current")
@@ -1577,36 +1604,8 @@ test("rank-by dropdown, chat direction sync (>5 models), combined scenarios, his
     uiText("en-US", "traceAssistant.costQA.usagePremiseUnverified")
   )
   await expect(f4Observed).not.toContainText("48.00")
-  expect(fixture.unexpected).toEqual([])
-})
 
-test("guardrails, missing-model attribution, and empty directional growth vs zero baselines", async ({
-  page,
-}) => {
-  const { panel, open, result, queries, fixture } = await setup(page, "manage")
-  let loader: (current: boolean) => unknown = (current) =>
-    multiModelMetrics(current, { previousAdditive: false })
-  await page.route("**/spaces/space-a/signoz/traces/metrics?*", (route) => {
-    const query = new URL(route.request().url()).searchParams
-    queries.push(query)
-    const current = Number(query.get("from")) === start
-    return route.fulfill({ json: { code: 0, data: loader(current) } })
-  })
-  const refreshWith = async (next: (current: boolean) => unknown) => {
-    loader = next
-    const before = queries.length
-    await result
-      .getByTestId("cost-guidance")
-      .getByRole("button", {
-        name: uiText("en-US", "assistantPricing.refresh"),
-      })
-      .click()
-    await expect.poll(() => queries.length).toBe(before + 2)
-    await expect(panel.getByTestId("aggregate-turn")).toHaveCount(0)
-  }
-  const input = panel.getByTestId("aggregate-input")
-  const turns = panel.getByTestId("aggregate-turn")
-  const ask = async (q: string) => {
+  const askCounted = async (q: string) => {
     const count = await turns.count()
     await input.fill(q)
     await input.press("Enter")
@@ -1614,138 +1613,155 @@ test("guardrails, missing-model attribution, and empty directional growth vs zer
   }
 
   // Guardrail 1: previous-period overlap
-  await open.click()
-  await expect(result).toContainText(
-    uiText("en-US", "traceAssistant.cost.overlap")
-  )
-  await result.getByTestId("cost-rank-mode").selectOption("growth")
-  await expect(result.getByTestId("cost-rank-guardrail")).toContainText(
-    uiText("en-US", "traceAssistant.cost.overlap")
-  )
-  await expect(result.getByTestId("cost-comparison-chart")).toHaveCount(0)
-  await ask("Which model had the largest cost change?")
-  await expect(turns.last().getByTestId("aggregate-answer")).toContainText(
-    /overlap/i
-  )
+  await test.step("guardrail: previous-period overlap", async () => {
+    await select.selectOption("current")
+    await refreshWith((current) =>
+      multiModelMetrics(current, { previousAdditive: false })
+    )
+    await expect(result).toContainText(
+      uiText("en-US", "traceAssistant.cost.overlap")
+    )
+    await select.selectOption("growth")
+    await expect(result.getByTestId("cost-rank-guardrail")).toContainText(
+      uiText("en-US", "traceAssistant.cost.overlap")
+    )
+    await expect(result.getByTestId("cost-comparison-chart")).toHaveCount(0)
+    await askCounted("Which model had the largest cost change?")
+    await expect(turns.last().getByTestId("aggregate-answer")).toContainText(
+      /overlap/i
+    )
+  })
 
   // Guardrail 2: mixed currencies (USD previous vs JPY current)
-  await refreshWith((current) =>
-    multiModelMetrics(current, { previousCurrency: "USD", currency: "JPY" })
-  )
-  await result.getByTestId("cost-rank-mode").selectOption("movement")
-  await expect(result.getByTestId("cost-rank-guardrail")).toContainText(
-    /JPY.*USD/
-  )
-  await expect(result.getByTestId("cost-comparison-chart")).toHaveCount(0)
+  await test.step("guardrail: mixed currencies (USD vs JPY)", async () => {
+    await refreshWith((current) =>
+      multiModelMetrics(current, { previousCurrency: "USD", currency: "JPY" })
+    )
+    await select.selectOption("movement")
+    await expect(result.getByTestId("cost-rank-guardrail")).toContainText(
+      /JPY.*USD/
+    )
+    await expect(result.getByTestId("cost-comparison-chart")).toHaveCount(0)
+  })
 
   // Guardrail 3: single native currency JPY (no USD conversion)
-  await refreshWith((current) =>
-    multiModelMetrics(current, { currency: "JPY" })
-  )
-  await result.getByTestId("cost-rank-mode").selectOption("movement")
-  await expect(result.getByTestId("cost-comparison-chart")).toContainText(
-    "−JPY 60"
-  )
-  await expect(result.getByTestId("cost-comparison-chart")).not.toContainText(
-    "USD"
-  )
+  await test.step("guardrail: single native currency JPY", async () => {
+    await refreshWith((current) =>
+      multiModelMetrics(current, { currency: "JPY" })
+    )
+    await select.selectOption("movement")
+    await expect(result.getByTestId("cost-comparison-chart")).toContainText(
+      "−JPY 60"
+    )
+    await expect(result.getByTestId("cost-comparison-chart")).not.toContainText(
+      "USD"
+    )
+  })
 
   // Finding 1A: classic-1 absent in partial current period.
-  await refreshWith((current) =>
-    customWindowMetrics(
-      current,
-      current
-        ? [
-            { value: "other-1", amount: "40", calls: 1 },
-            { value: "private-2", amount: null, calls: 1, unknown: 1 },
-          ]
-        : [{ value: "classic-1", amount: "100", calls: 1 }]
+  await test.step("Finding 1A: missing model in partial current period", async () => {
+    await refreshWith((current) =>
+      customWindowMetrics(
+        current,
+        current
+          ? [
+              { value: "other-1", amount: "40", calls: 1 },
+              { value: "private-2", amount: null, calls: 1, unknown: 1 },
+            ]
+          : [{ value: "classic-1", amount: "100", calls: 1 }]
+      )
     )
-  )
-  await ask("How did classic-1 spend change?")
-  const ansA = await turns.last().getByTestId("aggregate-answer").innerText()
-  expect(ansA).toContain("No calls for classic-1 in Current")
-  expect(ansA).toContain("Current · All models")
-  expect(ansA).not.toMatch(/Current\s*·\s*classic-1/i)
+    await askCounted("How did classic-1 spend change?")
+    const ansA = await turns.last().getByTestId("aggregate-answer").innerText()
+    expect(ansA).toContain("No calls for classic-1 in Current")
+    expect(ansA).toContain("Current · All models")
+    expect(ansA).not.toMatch(/Current\s*·\s*classic-1/i)
+  })
 
   // Finding 1B: reversed period order (classic-1 absent in partial previous period).
-  await refreshWith((current) =>
-    customWindowMetrics(
-      current,
-      current
-        ? [{ value: "classic-1", amount: "100", calls: 1 }]
-        : [
-            { value: "other-1", amount: "40", calls: 1 },
-            { value: "private-2", amount: null, calls: 1, unknown: 1 },
-          ]
+  await test.step("Finding 1B: missing model in partial previous period", async () => {
+    await refreshWith((current) =>
+      customWindowMetrics(
+        current,
+        current
+          ? [{ value: "classic-1", amount: "100", calls: 1 }]
+          : [
+              { value: "other-1", amount: "40", calls: 1 },
+              { value: "private-2", amount: null, calls: 1, unknown: 1 },
+            ]
+      )
     )
-  )
-  await ask("How did classic-1 spend change?")
-  const ansB = await turns.last().getByTestId("aggregate-answer").innerText()
-  expect(ansB).toContain("No calls for classic-1 in Previous")
-  expect(ansB).toContain("Previous · All models")
-  expect(ansB).not.toMatch(/Previous\s*·\s*classic-1/i)
+    await askCounted("How did classic-1 spend change?")
+    const ansB = await turns.last().getByTestId("aggregate-answer").innerText()
+    expect(ansB).toContain("No calls for classic-1 in Previous")
+    expect(ansB).toContain("Previous · All models")
+    expect(ansB).not.toMatch(/Previous\s*·\s*classic-1/i)
+  })
 
   // Finding 7A: all 5 comparable models flat/up + only model-d zero baseline.
-  await refreshWith((current) =>
-    customWindowMetrics(
-      current,
-      current
-        ? [
-            { value: "model-a", amount: "6", calls: 6 },
-            { value: "model-b", amount: "100", calls: 10 },
-            { value: "model-c", amount: "40", calls: 4 },
-            { value: "model-d", amount: "50", calls: 5 },
-            { value: "model-s", amount: "60", calls: 6 },
-            { value: "model-e", amount: "10", calls: 1 },
-          ]
-        : [
-            { value: "model-a", amount: "2", calls: 2 },
-            { value: "model-b", amount: "80", calls: 8 },
-            { value: "model-c", amount: "20", calls: 2 },
-            { value: "model-s", amount: "60", calls: 6 },
-            { value: "model-e", amount: "10", calls: 1 },
-          ]
+  await test.step("Finding 7A: empty directional growth decrease vs zero baseline", async () => {
+    await refreshWith((current) =>
+      customWindowMetrics(
+        current,
+        current
+          ? [
+              { value: "model-a", amount: "6", calls: 6 },
+              { value: "model-b", amount: "100", calls: 10 },
+              { value: "model-c", amount: "40", calls: 4 },
+              { value: "model-d", amount: "50", calls: 5 },
+              { value: "model-s", amount: "60", calls: 6 },
+              { value: "model-e", amount: "10", calls: 1 },
+            ]
+          : [
+              { value: "model-a", amount: "2", calls: 2 },
+              { value: "model-b", amount: "80", calls: 8 },
+              { value: "model-c", amount: "20", calls: 2 },
+              { value: "model-s", amount: "60", calls: 6 },
+              { value: "model-e", amount: "10", calls: 1 },
+            ]
+      )
     )
-  )
-  await ask("Which model had the largest percentage decrease in cost?")
-  const decAns = turns.last().getByTestId("aggregate-answer")
-  await expect(decAns).toContainText(
-    uiText("en-US", "traceAssistant.costQA.noGrowthDecrease")
-  )
-  await expect(decAns).toContainText("model-d")
-  await expect(decAns).not.toContainText(/every model had a zero/i)
-  const overviewEmpty = result.getByTestId("cost-rank-empty")
-  await expect(overviewEmpty).toContainText(
-    uiText("en-US", "traceAssistant.cost.noChangeMatch.growthDecrease")
-  )
-  await expect(overviewEmpty).toContainText("model-d")
+    await askCounted("Which model had the largest percentage decrease in cost?")
+    const decAns = turns.last().getByTestId("aggregate-answer")
+    await expect(decAns).toContainText(
+      uiText("en-US", "traceAssistant.costQA.noGrowthDecrease")
+    )
+    await expect(decAns).toContainText("model-d")
+    await expect(decAns).not.toContainText(/every model had a zero/i)
+    const overviewEmpty = result.getByTestId("cost-rank-empty")
+    await expect(overviewEmpty).toContainText(
+      uiText("en-US", "traceAssistant.cost.noChangeMatch.growthDecrease")
+    )
+    await expect(overviewEmpty).toContainText("model-d")
+  })
 
   // Finding 7B (inverse): all comparable flat/down + only model-d zero baseline.
-  await refreshWith((current) =>
-    customWindowMetrics(
-      current,
-      current
-        ? [
-            { value: "model-a", amount: "6", calls: 2 },
-            { value: "model-b", amount: "80", calls: 8 },
-            { value: "model-c", amount: "40", calls: 4 },
-            { value: "model-d", amount: "50", calls: 5 },
-          ]
-        : [
-            { value: "model-a", amount: "10", calls: 2 },
-            { value: "model-b", amount: "100", calls: 10 },
-            { value: "model-c", amount: "100", calls: 10 },
-          ]
+  await test.step("Finding 7B: empty directional growth increase vs zero baseline", async () => {
+    await refreshWith((current) =>
+      customWindowMetrics(
+        current,
+        current
+          ? [
+              { value: "model-a", amount: "6", calls: 2 },
+              { value: "model-b", amount: "80", calls: 8 },
+              { value: "model-c", amount: "40", calls: 4 },
+              { value: "model-d", amount: "50", calls: 5 },
+            ]
+          : [
+              { value: "model-a", amount: "10", calls: 2 },
+              { value: "model-b", amount: "100", calls: 10 },
+              { value: "model-c", amount: "100", calls: 10 },
+            ]
+      )
     )
-  )
-  await ask("Which model had the largest percentage increase in cost?")
-  const incAns = turns.last().getByTestId("aggregate-answer")
-  await expect(incAns).toContainText(
-    uiText("en-US", "traceAssistant.costQA.noGrowthIncrease")
-  )
-  await expect(incAns).toContainText("model-d")
-  await expect(incAns).not.toContainText(/every model had a zero/i)
+    await askCounted("Which model had the largest percentage increase in cost?")
+    const incAns = turns.last().getByTestId("aggregate-answer")
+    await expect(incAns).toContainText(
+      uiText("en-US", "traceAssistant.costQA.noGrowthIncrease")
+    )
+    await expect(incAns).toContainText("model-d")
+    await expect(incAns).not.toContainText(/every model had a zero/i)
+  })
   expect(fixture.unexpected).toEqual([])
 })
 
@@ -1810,159 +1826,238 @@ test("usage scenarios stay strictly local even with a model selected and excerpt
   expect(fixture.unexpected).toEqual([])
 })
 
-for (const [locale, theme, width] of [
-  ["en-US", "light", 390],
-  ["zh-CN", "dark", 390],
-  ["ja-JP", "light", 1280],
-] as const) {
-  test(`02A cost comparison chart fits cleanly in ${locale} (${theme}, ${width}px)`, async ({
-    page,
-  }, info) => {
-    await page.setViewportSize({ width, height: 844 })
-    await prepare(page, locale)
-    await page.addInitScript((mode) => {
-      localStorage.setItem("theme", mode)
-      document.documentElement.classList.toggle("dark", mode === "dark")
-    }, theme)
-    await mcpPage(page, {
-      traceDetail: true,
-      navigate: false,
-      spacePermissions: ["telemetry.trace.read", "model_pricing.read"],
-    })
-    await page.route("**/spaces/space-a/signoz/traces/list", (route) =>
-      route.fulfill({
-        json: {
-          code: 0,
-          data: {
-            data: [],
-            meta: { page: 1, limit: 20, totalItems: 0, totalPages: 0 },
-          },
+test("02A cost comparison chart fits cleanly across locales, themes, and viewports", async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 1280, height: 844 })
+  await prepare(page, "ja-JP")
+  await page.addInitScript(() => {
+    localStorage.setItem("theme", "light")
+    document.documentElement.classList.remove("dark")
+  })
+  await mcpPage(page, {
+    traceDetail: true,
+    navigate: false,
+    spacePermissions: ["telemetry.trace.read", "model_pricing.read"],
+  })
+  await page.route("**/spaces/space-a/signoz/traces/list", (route) =>
+    route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          data: [],
+          meta: { page: 1, limit: 20, totalItems: 0, totalPages: 0 },
         },
-      })
-    )
-    let loader: (current: boolean) => unknown = (current) =>
-      multiModelMetrics(current)
-    const metricFetches: number[] = []
-    await page.route("**/spaces/space-a/signoz/traces/metrics?*", (route) => {
-      metricFetches.push(1)
-      const query = new URL(route.request().url()).searchParams
-      const current = Number(query.get("from")) === start
-      return route.fulfill({ json: { code: 0, data: loader(current) } })
+      },
     })
-    await page.goto(
-      `/trace?spaceId=space-a&agent=Codex&from=${from}&to=${to}&env=production`
-    )
-    await page.getByTestId("trace-assistant-open").click()
-    const panel = page.getByTestId("trace-assistant")
+  )
+  const metricsSource = {
+    load: (current: boolean): unknown => multiModelMetrics(current),
+  }
+  const metricFetches: number[] = []
+  await page.route("**/spaces/space-a/signoz/traces/metrics?*", (route) => {
+    metricFetches.push(1)
+    const query = new URL(route.request().url()).searchParams
+    const current = Number(query.get("from")) === start
+    return route.fulfill({
+      json: { code: 0, data: metricsSource.load(current) },
+    })
+  })
+  await page.goto(
+    `/trace?spaceId=space-a&agent=Codex&from=${from}&to=${to}&env=production`
+  )
+  await page.getByTestId("trace-assistant-open").click()
+  const panel = page.getByTestId("trace-assistant")
+  const select = panel.getByTestId("cost-rank-mode")
+  const chart = panel.getByTestId("cost-comparison-chart")
+
+  const switchLocaleAndTheme = async (
+    fromLocale: "ja-JP" | "zh-CN",
+    toLocale: "zh-CN" | "en-US",
+    toLangKey: "zh" | "en",
+    nextTheme: "light" | "dark"
+  ) => {
+    await page.setViewportSize({ width: 1280, height: 844 })
+    const userButton = page.getByRole("button", {
+      name: "Reviewer",
+      exact: true,
+    })
+    await userButton.click()
+    await page
+      .getByRole("menuitem", {
+        name: uiText(fromLocale, "user.language"),
+        exact: true,
+      })
+      .click()
+    await page
+      .getByRole("menuitem", {
+        name: uiText(fromLocale, `language.${toLangKey}`),
+        exact: true,
+      })
+      .click()
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.lang))
+      .toBe(toLocale)
+
+    await userButton.click()
+    await page
+      .getByRole("menuitem", {
+        name: uiText(toLocale, "user.theme"),
+        exact: true,
+      })
+      .click()
+    await page
+      .getByRole("menuitem", {
+        name: uiText(toLocale, `theme.${nextTheme}`),
+        exact: true,
+      })
+      .click()
+    await expect
+      .poll(() =>
+        page.evaluate(() => document.documentElement.classList.contains("dark"))
+      )
+      .toBe(nextTheme === "dark")
+  }
+
+  const assertGrowthChartFits = async (
+    locale: "ja-JP" | "zh-CN" | "en-US",
+    theme: "light" | "dark",
+    width: number,
+    screenshot: boolean
+  ) => {
+    await page.setViewportSize({ width, height: 844 })
     await panel.getByTestId("ask-cost").click()
-    const select = panel.getByTestId("cost-rank-mode")
     await select.selectOption("growth")
-    const chart = panel.getByTestId("cost-comparison-chart")
     await expect(chart).toBeVisible()
     await expect(chart).toContainText("+200.00%")
+    await expect(chart.locator("figcaption")).toHaveText(
+      uiText(locale, "traceAssistant.costQA.comparisonTitle.growth")
+    )
     const overflow = await chart.evaluate(
       (el) => el.scrollWidth > el.clientWidth + 1
     )
     expect(overflow).toBe(false)
-    await chart.scrollIntoViewIfNeeded()
-    await page.screenshot({
-      path: info.outputPath(`cost-02a-${locale}-${theme}-${width}.png`),
-      animations: "disabled",
-    })
+    if (screenshot) {
+      await chart.scrollIntoViewIfNeeded()
+      await page.screenshot({
+        path: info.outputPath(`cost-02a-${locale}-${theme}-${width}.png`),
+        animations: "disabled",
+      })
+    }
+  }
 
-    // Finding 8: on narrow 390px en-US panel, verify Finding 3 total-266 parity (USD 7.20 vs USD 319.20)
-    // and identical SVG track widths / monotonic fill pixel widths without extra page reloads.
-    if (locale === "en-US") {
-      const chatInput = panel.getByTestId("aggregate-input")
-      const chatTurns = panel.getByTestId("aggregate-turn")
-      await chatInput.fill(
-        "What if we increase usage by 20% for the model with the highest total spend growth percentage?"
-      )
-      await chatInput.press("Enter")
-      await expect(
-        chatTurns.last().getByTestId("aggregate-answer")
-      ).toContainText("model-a")
-      await expect(
-        chatTurns.last().getByTestId("aggregate-answer")
-      ).toContainText("USD 7.20")
-      await expect(
-        chatTurns.last().getByTestId("aggregate-answer")
-      ).not.toContainText("319.20")
-      await chatInput.fill(
-        "What if we increase total usage across all models by 20%?"
-      )
-      await chatInput.press("Enter")
-      await expect(
-        chatTurns.last().getByTestId("aggregate-answer")
-      ).toContainText("USD 319.20")
-      await expect(
-        chatTurns.last().getByTestId("aggregate-answer")
-      ).not.toContainText("model-a")
+  // 1. Desktop (1280px) in ja-JP light
+  await test.step("ja-JP (light, 1280px)", async () => {
+    await assertGrowthChartFits("ja-JP", "light", 1280, true)
+  })
 
-      const narrowCases: {
-        model: string
-        prev: CustomModelItem[]
-        curr: CustomModelItem[]
-        relation: "gt" | "eq"
-      }[] = [
-        {
-          model: "tiny-model",
-          prev: [{ value: "tiny-model", amount: "0.00001", calls: 1 }],
-          curr: [{ value: "tiny-model", amount: "0.0000100123", calls: 1 }],
-          relation: "gt",
-        },
-        {
-          model: "large-model",
-          prev: [{ value: "large-model", amount: "1000", calls: 10 }],
-          curr: [{ value: "large-model", amount: "1001.23", calls: 10 }],
-          relation: "gt",
-        },
-        {
-          model: "flat-model",
-          prev: [{ value: "flat-model", amount: "42", calls: 4 }],
-          curr: [{ value: "flat-model", amount: "42", calls: 4 }],
-          relation: "eq",
-        },
-      ]
-      for (const item of narrowCases) {
-        loader = (current) =>
-          customWindowMetrics(current, current ? item.curr : item.prev)
-        const before = metricFetches.length
-        await panel
-          .getByTestId("cost-guidance")
-          .getByRole("button", {
-            name: uiText("en-US", "assistantPricing.refresh"),
-          })
-          .click()
-        await expect.poll(() => metricFetches.length).toBe(before + 2)
-        await select.selectOption("growth")
-        await expect(chart).toContainText(item.model)
-        const measured = await chart.evaluate((el) => {
-          const svgs = Array.from(el.querySelectorAll("svg"))
-          const bars = svgs.map((svg) => {
-            const rects = Array.from(svg.querySelectorAll("rect"))
-            const fill = rects[rects.length - 1]
-            return {
-              trackWidth: svg.getBoundingClientRect().width,
-              fillWidth: fill ? fill.getBoundingClientRect().width : 0,
-            }
-          })
-          return { overflow: el.scrollWidth > el.clientWidth + 1, bars }
+  // 2. Narrow (390px) in zh-CN dark
+  await test.step("zh-CN (dark, 390px)", async () => {
+    await switchLocaleAndTheme("ja-JP", "zh-CN", "zh", "dark")
+    await assertGrowthChartFits("zh-CN", "dark", 390, true)
+  })
+
+  // 3. Tablet (768px) and Narrow (390px) in en-US light
+  await test.step("en-US (light, 768px & 390px)", async () => {
+    await switchLocaleAndTheme("zh-CN", "en-US", "en", "light")
+    await assertGrowthChartFits("en-US", "light", 768, false)
+    await assertGrowthChartFits("en-US", "light", 390, true)
+  })
+
+  // Finding 8: on narrow 390px en-US panel, verify Finding 3 total-266 parity (USD 7.20 vs USD 319.20)
+  // and identical SVG track widths / monotonic fill pixel widths without extra page reloads.
+  await test.step("en-US (390px) Finding 3 total-266 parity", async () => {
+    const chatInput = panel.getByTestId("aggregate-input")
+    const chatTurns = panel.getByTestId("aggregate-turn")
+    await chatInput.fill(
+      "What if we increase usage by 20% for the model with the highest total spend growth percentage?"
+    )
+    await chatInput.press("Enter")
+    await expect(
+      chatTurns.last().getByTestId("aggregate-answer")
+    ).toContainText("model-a")
+    await expect(
+      chatTurns.last().getByTestId("aggregate-answer")
+    ).toContainText("USD 7.20")
+    await expect(
+      chatTurns.last().getByTestId("aggregate-answer")
+    ).not.toContainText("319.20")
+    await chatInput.fill(
+      "What if we increase total usage across all models by 20%?"
+    )
+    await chatInput.press("Enter")
+    await expect(
+      chatTurns.last().getByTestId("aggregate-answer")
+    ).toContainText("USD 319.20")
+    await expect(
+      chatTurns.last().getByTestId("aggregate-answer")
+    ).not.toContainText("model-a")
+  })
+
+  const narrowCases: {
+    model: string
+    prev: CustomModelItem[]
+    curr: CustomModelItem[]
+    relation: "gt" | "eq"
+  }[] = [
+    {
+      model: "tiny-model",
+      prev: [{ value: "tiny-model", amount: "0.00001", calls: 1 }],
+      curr: [{ value: "tiny-model", amount: "0.0000100123", calls: 1 }],
+      relation: "gt",
+    },
+    {
+      model: "large-model",
+      prev: [{ value: "large-model", amount: "1000", calls: 10 }],
+      curr: [{ value: "large-model", amount: "1001.23", calls: 10 }],
+      relation: "gt",
+    },
+    {
+      model: "flat-model",
+      prev: [{ value: "flat-model", amount: "42", calls: 4 }],
+      curr: [{ value: "flat-model", amount: "42", calls: 4 }],
+      relation: "eq",
+    },
+  ]
+  for (const item of narrowCases) {
+    await test.step(`en-US (390px) SVG track/fill width: ${item.model}`, async () => {
+      metricsSource.load = (current) =>
+        customWindowMetrics(current, current ? item.curr : item.prev)
+      const before = metricFetches.length
+      await panel
+        .getByTestId("cost-guidance")
+        .getByRole("button", {
+          name: uiText("en-US", "assistantPricing.refresh"),
         })
-        expect(measured.overflow).toBe(false)
-        expect(measured.bars).toHaveLength(2)
-        const [prevBar, currBar] = measured.bars
-        expect(Math.abs(currBar.trackWidth - prevBar.trackWidth)).toBeLessThan(
+        .click()
+      await expect.poll(() => metricFetches.length).toBe(before + 2)
+      await select.selectOption("growth")
+      await expect(chart).toContainText(item.model)
+      const measured = await chart.evaluate((el) => {
+        const svgs = Array.from(el.querySelectorAll("svg"))
+        const bars = svgs.map((svg) => {
+          const rects = Array.from(svg.querySelectorAll("rect"))
+          const fill = rects[rects.length - 1]
+          return {
+            trackWidth: svg.getBoundingClientRect().width,
+            fillWidth: fill ? fill.getBoundingClientRect().width : 0,
+          }
+        })
+        return { overflow: el.scrollWidth > el.clientWidth + 1, bars }
+      })
+      expect(measured.overflow).toBe(false)
+      expect(measured.bars).toHaveLength(2)
+      const [prevBar, currBar] = measured.bars
+      expect(Math.abs(currBar.trackWidth - prevBar.trackWidth)).toBeLessThan(
+        0.5
+      )
+      if (item.relation === "gt") {
+        expect(currBar.fillWidth).toBeGreaterThan(prevBar.fillWidth)
+      } else {
+        expect(Math.abs(currBar.fillWidth - prevBar.fillWidth)).toBeLessThan(
           0.5
         )
-        if (item.relation === "gt") {
-          expect(currBar.fillWidth).toBeGreaterThan(prevBar.fillWidth)
-        } else {
-          expect(Math.abs(currBar.fillWidth - prevBar.fillWidth)).toBeLessThan(
-            0.5
-          )
-        }
       }
-    }
-  })
-}
+    })
+  }
+})

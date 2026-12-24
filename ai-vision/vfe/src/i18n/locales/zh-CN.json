@@ -5260,6 +5260,11 @@
       "usagePremiseUnverified": "仅凭费用汇总无法核实所述的用量变化。",
       "tiedTarget": "有多个模型在该排序中并列第一（{{models}}）。请选择其中一个模型来估算用量情景。",
       "ambiguousRank": "请指定要比较的排序方式。",
+      "percentageRankChoices": {
+        "increase": "百分比增长",
+        "decrease": "百分比下降",
+        "absolute": "百分比变化"
+      },
       "total": "{{scope}} · {{name}} {{amount}}",
       "amounts": "总费用",
       "change": "{{name}} · 上一时段 {{before}}，当前 {{after}}，差额 {{delta}}。",

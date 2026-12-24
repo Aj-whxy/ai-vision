@@ -271,13 +271,13 @@ export function answerCost(
   const compare = topic === "drivers" || topic === "change"
   const overall = parsed.overallScope
   const inherit =
-    parsed.refersPrevious ||
-    (!overall &&
-      !ranked &&
-      (compare ||
-        topic === "savings" ||
-        parsed.priorPeriod ||
-        parsed.currentPeriod))
+    !ranked &&
+    (parsed.refersPrevious ||
+      (!overall &&
+        (compare ||
+          topic === "savings" ||
+          parsed.priorPeriod ||
+          parsed.currentPeriod)))
   let model = mentioned ?? (inherit ? previous?.model : undefined)
   if (!window && (compare || parsed.priorPeriod || ranked || model))
     return refuse("scope")
@@ -558,6 +558,33 @@ export function answerCost(
         question: prompt,
         reset: true,
       })
+      const growthRankChoice = (
+        direction: Exclude<GrowthDirection, "signed">,
+        prompt: string
+      ) => ({
+        label: tr("percentageRankChoices." + direction),
+        question: prompt,
+        reset: true,
+      })
+      const percentageChoices = [
+        growthRankChoice(
+          "increase",
+          "Which model had the highest percentage increase in cost?"
+        ),
+        growthRankChoice(
+          "decrease",
+          "Which model had the largest percentage decrease in cost?"
+        ),
+        growthRankChoice(
+          "absolute",
+          "Which model had the largest percentage change in cost?"
+        ),
+      ]
+      const monetaryChoices = [
+        rankChoice("increase", "Rank by increase"),
+        rankChoice("decrease", "Rank by decrease"),
+        rankChoice("movement", "Rank by absolute movement"),
+      ]
       return {
         topic: "unsupported",
         supported: false,
@@ -567,17 +594,11 @@ export function answerCost(
               rankChoice("current", "Rank by current spend"),
               ...(parsed.hasRelative
                 ? [rankChoice("growth", "Rank by growth rate")]
-                : [
-                    rankChoice("increase", "Rank by increase"),
-                    rankChoice("decrease", "Rank by decrease"),
-                    rankChoice("movement", "Rank by absolute movement"),
-                  ]),
+                : monetaryChoices),
             ]
-          : [
-              rankChoice("increase", "Rank by increase"),
-              rankChoice("decrease", "Rank by decrease"),
-              rankChoice("movement", "Rank by absolute movement"),
-            ],
+          : parsed.hasRelative
+            ? percentageChoices
+            : monetaryChoices,
       }
     }
     const request = resolveDriverRanking(parsed, result)

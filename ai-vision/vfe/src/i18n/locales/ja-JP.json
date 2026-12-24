@@ -5273,6 +5273,11 @@
       "usagePremiseUnverified": "費用の集計値だけでは、指定された利用量の変化を確認できません。",
       "tiedTarget": "その順位で複数のモデルが同率 1 位です（{{models}}）。利用量シナリオを見積もるモデルを 1 つ選んでください。",
       "ambiguousRank": "比較する並び替え基準を指定してください。",
+      "percentageRankChoices": {
+        "increase": "増加率",
+        "decrease": "減少率",
+        "absolute": "変化率"
+      },
       "total": "{{scope}} · {{name}} は {{amount}} です。",
       "amounts": "合計費用",
       "change": "{{name}} は {{before}} から {{after}} になり、差額は {{delta}} です。",

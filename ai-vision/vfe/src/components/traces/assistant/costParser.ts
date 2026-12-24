@@ -1,4 +1,6 @@
 import {
+  maskModelInText,
+  nonModelHyphenated,
   relativeRank,
   superlative,
   type CostRankMode,
@@ -304,13 +306,13 @@ function chineseIntent(question: string): SpendIntent {
 // Mask non-billing idioms and technical service/operational names before
 // evaluating active/passive billing verbs (charge/charged/bill/billed/pay/paid).
 const enNonBillingIdioms =
-  /\b(?:in|take|took|taking|put)\s+charge\b|\b(?:battery|phone|laptop|device|tablet|watch|car|vehicle|ev|headphones?|earbuds?|controller|power\s*bank|capacitor|cell)\b[^?.!]{0,24}\bcharg(?:e|es|ed|ing)\b|\bcharg(?:e|es|ed|ing)\b[^?.!]{0,24}\b(?:battery|phone|laptop|device|tablet|watch|car|vehicle|ev|headphones?|earbuds?|controller|power\s*bank|capacitor|cell)\b|\b(?:electric(?:al)?|positive|negative|static|net|surface|ion)\s+charges?\b|\bcharge\s+(?:level|state|cycle|capacity|density|carrier)\b|\bcharged\s+with\b|\bcharg(?:e|es|ed|ing)\s+(?:ahead|forward|at|into)\b|\b(?:(?:the|a|this|that|our|my|their|credit\s+card|card|stripe|api)\s+)?charge\s+(?:fail(?:ed|s|ing)?|succeed(?:ed|s|ing)?|timed?\s+out|error(?:ed)?|declin(?:ed|es)|reject(?:ed|s)|pend(?:ing|ed)|retri(?:ed|es)|process(?:ed|ing)?|complet(?:ed|es))\b|\bbill\s+of\s+(?:materials|lading|rights|sale|health|exchange)\b|\bpay(?:ing|s)?\s+attention\b|\bpaid\s+attention\b|\bpay(?:ing|s)?\s+off\b|\bpaid\s+off\b|\b(?:billing|charge|payment)[-_ ]?(?:api|service|endpoint|module|webhook|worker|job|error|failure|exception|timeout|bug|issue|crash|outage|handler|flow|pipeline|system|status|code)\b/gi
+  /\b(?:in|take|took|taking|put)\s+charge\b|\bfree\s+of\s+charge\b|\b(?:battery|phone|laptop|device|tablet|watch|car|vehicle|ev|headphones?|earbuds?|controller|power\s*bank|capacitor|cell)\b[^?.!]{0,24}\bcharg(?:e|es|ed|ing)\b|\bcharg(?:e|es|ed|ing)\b[^?.!]{0,24}\b(?:battery|phone|laptop|device|tablet|watch|car|vehicle|ev|headphones?|earbuds?|controller|power\s*bank|capacitor|cell)\b|\b(?:electric(?:al)?|positive|negative|static|net|surface|ion)\s+charges?\b|\bcharge\s+(?:level|state|cycle|capacity|density|carrier)\b|\bcharged\s+with\b|\bcharg(?:e|es|ed|ing)\s+(?:ahead|forward|at|into)\b|\b(?:(?:the|a|this|that|our|my|their|credit\s+card|card|stripe|api)\s+)?(?:billing|charge|payment)(?:\s+(?:check|step|sync|hook|validation|verification))?\s+(?:(?:is|was|are|were|been)\s+)?(?:fail(?:ed|s|ing)?|succeed(?:ed|s|ing)?|timed?\s+out|error(?:ed)?|crash(?:ed|es|ing)?|declin(?:ed|es)|reject(?:ed|s)|pend(?:ing|ed)|retri(?:ed|es)|process(?:ed|ing)?|complet(?:ed|es))\b|\bbill\s+of\s+(?:materials|lading|rights|sale|health|exchange)\b|\bpay(?:ing|s)?\s+attention\b|\bpaid\s+attention\b|\bpay(?:ing|s)?\s+off\b|\bpaid\s+off\b|\b(?:billing|charge|payment)[-_ ]?(?:api|service|endpoint|module|webhook|worker|job|task|error|failure|exception|timeout|bug|issue|crash|outage|handler|flow|pipeline|system|status|code)s?\b/gi
 
 const cjkNonBillingIdioms =
-  /(?:課金|請求|支払[い]?|決済)\s*(?:API|サービス|エンドポイント|モジュール|システム|エラー|障害|失敗|タイムアウト|処理|Webhook)|(?:计费|收费|账单|支付|付款)\s*(?:API|接口|服务|模块|系统|报错|失败|错误|超时|异常)/gi
+  /(?:課金|請求|支払[い]?|決済)\s*(?:API|サービス|エンドポイント|モジュール|システム|エラー|障害|失敗|タイムアウト|処理|Webhook)|(?:计费|收费|扣费|账单|支付|付款)\s*(?:API|接口|服务|模块|系统|报错|失败|错误|超时|异常)/gi
 
 const enDirectCostKeywords =
-  /\b(?:costs?|prices?|pricing|unpriced|expensive|savings|save money|money spent|dollars?|usd|cny|jpy|eur)\b/i
+  /\b(?:cost(?:s|ing)?|prices?|priced|pricing|un[- ]?priced|expensive|savings|save money|money spent|dollars?|monetary|usd|cny|jpy|eur)\b/i
 
 const enBillNounOrVerb =
   /\b(?<![a-z0-9_-])(?:bills?|billed|billing)(?![a-z0-9_-])\b/i
@@ -334,28 +336,28 @@ const enBillingPayPattern =
   /\bhow\s+much\b[^?.!]*\b(?:pay|paid|paying|charg(?:e|es|ed|ing)|bill(?:s|ed|ing)?)\b|\b(?:what\b[^?.!]*|will|would|did|do|can|could|were|was|are|have|has)\s+(?:we|i|they)\s+(?:be(?:ing)?\s+)?(?:pay|paid|paying|charg(?:e|ed|ing)|bill(?:ed|ing))\b/i
 
 const cjkCostKeywords =
-  /费用|成本|总额|价格|定价|计费|计价|缺价|单价|账单|多少钱|省多少钱|最贵|开销|人民币|(?:美|欧|日)元|[能可]省多少|費用|料金|コスト|課金|いくら|何円|請求(?:額|金額|され|された)|支払(?:い)?金額|支払った(?:金額|費用|額)|(?:どのくらい|どれくらい)(?:請求|支払|払|課金)|増加額|減少額/i
+  /费用|成本|总额|价格|定价|计费|计价|缺价|单价|账单|多少钱|省多少钱|最贵|开销|人民币|(?:美|欧|日)元|[能可]省多少|費用|料金|価格|単価|未計上|コスト|課金|いくら|何円|請求(?:額|金額|され|された)|支払(?:い)?金額|支払った(?:金額|費用|額)|(?:どのくらい|どれくらい)(?:請求|支払|払|課金)|増加額|減少額/i
 
 const zhFeeQuestionPattern =
   /花钱|(?:怎么|如何|按什么|是否)收费|收费(?:吗|标准)|被收了多少(?:钱|费)?(?!\s*[条个件次份笔])|收了(?:我们|我)多少钱?|(?:^|[\s\p{P}])(?:总|合计|结算|消费)?金额[呢啊呀吗]?[？?]/u
 
 const cjkBillingChargePattern =
-  /账单|(?:怎么|如何|按什么|是否)收费|收费(?:多少|吗|标准)|收了(?:我们|我)?多少|被收了|請求(?:額|金額|され|された|は|が)|課金(?:額|され|された)|支払(?:い)?金額|支払った(?:金額|費用|額)|(?:いくら|どのくらい|どれくらい)(?:払|支払|請求|課金)/i
+  /账单|(?:怎么|如何|按什么|是否)收费|收费(?:多少|吗|标准)|收了(?:我们|我)?多少|被收了|(?:被)?扣(?:除|减|掉)?了?(?:我们|我)?多少(?:费用|费|钱)|(?:被)?扣费(?:了)?多少|請求(?:額|金額|され|された|は|が)|課金(?:額|され|された)|支払(?:い)?金額|支払った(?:金額|費用|額)|(?:いくら|どのくらい|どれくらい)(?:払|支払|請求|課金)/i
 
 function classifyBillingRoute(
   question: string,
-  usageClause: ParsedUsageClause
+  usageClause: ParsedUsageClause,
+  enSanitized: string,
+  asksBillingPay: boolean
 ): {
   billingRoute: SpendIntent
   asksBillingPay: boolean
   asksBillingCharge: boolean
 } {
-  const enSanitized = question.replace(enNonBillingIdioms, " ")
   const cjkSanitized = question.replace(cjkNonBillingIdioms, " ")
   const enChargeOrBill =
     enBillNounOrVerb.test(enSanitized) ||
     enActivePassiveBillingVerb.test(enSanitized)
-  const asksBillingPay = enBillingPayPattern.test(enSanitized)
   const asksBillingCharge =
     enChargeOrBill || cjkBillingChargePattern.test(cjkSanitized)
 
@@ -413,8 +415,6 @@ const currentPattern =
   /本期|当前|这(?:个|一)?时段|今期|今回|現在|(?<![a-z0-9_/@:-])\b(?:current|now|this\s+(?:period|window|range|time))\b(?![-/_:@][a-z0-9])/i
 const refersPattern =
   /它|该模型|这个模型|那个模型|其中|该项|これ|それ|そのモデル|(?<![a-z0-9_/@:-])\b(?:it|its|that model|this model|that one)\b(?![-/_:@][a-z0-9])/i
-const nonModelHyphenated =
-  /\b(?:year-over-year|period-over-period|per-model|hour-by-hour|what-if|top-\d+|p-?95|un[- ]?priced|non-billable|fastest-growing|highest-spend|highest-cost|growth-rate|zero-baseline|non-zero|all-models)\b/gi
 
 function hasSyntacticModelToken(text: string): boolean {
   const cleaned = text.replace(nonModelHyphenated, " ")
@@ -440,11 +440,11 @@ const whyPattern =
   /为什么|为何|原因|なぜ|理由|why|drove|driver|contribut|贡献|拉动|推动/i
 const coveragePattern = /覆盖|已知|计价率|判明|カバー|coverage|known costs/i
 const gapsPattern =
-  /[缺漏]|未知|[没未][^。！？?]{0,16}[价費]|定价|配置|不明|未設定|未計上|unpriced|unknown|un[- ]?priced|missing|no pric|not priced/i
+  /[缺漏]|未知|[没未][^。！？?]{0,16}[价費]|定价|配置|不明|未設定|未計上|unpriced|unknown|un[- ]?priced|missing|no pric|(?:not(?:\s+yet)?|aren['’]t|isn['’]t)\s+priced/i
 
 const usageWord = /用量|利用量|使用量|\busage\b/i
 const costTopicWord =
-  /费用|花费|成本|支出|账单|收费|金额|多少钱|費用|コスト|料金|請求|増加額|減少額|\b(?:costs?|spend(?:ing)?|spent|prices?|pricing|bills?|billed|billing|charges?|charged|charging|pay|paid|paying|savings|dollars?|usd|cny|jpy|eur)\b/i
+  /费用|花费|成本|支出|账单|收费|金额|多少钱|費用|コスト|料金|価格|請求|増加額|減少額|\b(?:cost(?:s|ing)?|spend(?:ing)?|spent|prices?|priced|pricing|un[- ]?priced|bills?|billed|billing|charges?|charged|charging|pay|paid|paying|savings|dollars?|monetary|usd|cny|jpy|eur)\b/i
 
 const fastestGrowthPattern =
   /\b(?:fastest[- ]growing|grew\s+(?:the\s+)?fastest|fastest\s+(?:(?:total|overall)\s+)?(?:cost\s+|spend(?:ing)?\s+)?growth)\b|增长最快|增速最快|涨得最快|伸び率が最も高い|最も伸びた/i
@@ -464,23 +464,26 @@ const enNotLevelFollow = `(?!\\s+(?:${enIncreaseStem}|${enDecreaseStem}|${enUndi
 
 const absoluteModifierPattern = /\babsolute\b|绝对|絶対/i
 
+const enChangeModifier =
+  "(?:cost|spend(?:ing)?|total|overall|absolute|percent(?:age)?|relative|dollars?|monetary|usd|cny|jpy|eur)"
+
 // Negative-sign growth compounds ("negative growth rate", "负增长率",
 // "マイナス成長") express a decrease direction, so mask them before checking
 // increase stems to avoid false increase+decrease collision.
-const negativeGrowthCompoundPattern =
-  /\bnegative\s+(?:(?:cost|spend(?:ing)?|total|overall|absolute|percent(?:age)?|relative)\s+)*(?:growth|increase|gain|rise)\b|负(?:向|的)?(?:费用|花费|成本|支出)?(?:百分比|相对)?(?:增长|增加|增幅|涨幅|增速)(?:率)?|マイナス(?:の)?(?:費用|コスト|料金)?(?:パーセント|割合|相対)?(?:増加|成長|伸び)(?:率)?/gi
+const negativeGrowthCompoundPattern = new RegExp(
+  `\\bnegative\\s+(?:${enChangeModifier}\\s+)*(?:growth|increase|gain|rise)\\b|负(?:向|的)?(?:费用|花费|成本|支出|金额|人民币|(?:美|欧|日)元)?(?:绝对|百分比|相对)?(?:增长|增加|增幅|涨幅|增速)(?:率)?|マイナス(?:の)?(?:費用|コスト|料金|金額)?(?:絶対|パーセント|割合|相対)?(?:増加|成長|伸び)(?:率)?`,
+  "gi"
+)
 
-const enPositiveChangeCue =
-  "positive\\s+(?:(?:cost|spend(?:ing)?|total|overall|absolute|percent(?:age)?|relative)\\s+)*(?:change|delta|difference|movement|swing|shift|growth|rate)"
-const enNegativeChangeCue =
-  "negative\\s+(?:(?:cost|spend(?:ing)?|total|overall|absolute|percent(?:age)?|relative)\\s+)*(?:change|delta|difference|movement|swing|shift|growth|rate)"
+const enPositiveChangeCue = `positive\\s+(?:${enChangeModifier}\\s+)*(?:change|delta|difference|movement|swing|shift|growth|rate)`
+const enNegativeChangeCue = `negative\\s+(?:${enChangeModifier}\\s+)*(?:change|delta|difference|movement|swing|shift|growth|rate)`
 
 const increaseDirectionPattern = new RegExp(
-  `增[长加量幅速]|涨|上升|提高|变高|变多|多了|多花|更多|上扬|正(?:向|的)?(?:费用|花费|成本|支出)?(?:百分比|相对)?(?:变[化动]|增长|差额|变化率|变动率|增长率)|増加|増え|増額|伸び|上昇|引き上げ|上がっ|プラス(?:の)?(?:費用|コスト|料金)?(?:パーセント|割合|相対)?(?:変化|変動|差額|変化率|増減率|成長)|\\b(?:${enIncreaseStem}|${enPositiveChangeCue}|more\\s+(?:cost|spend\\w*)|cost\\s+more|spent\\s+more|higher\\s+(?:than|growth)|fastest)\\b`,
+  `增[长加量幅速]|涨|上升|提高|变高|变多|多了|多花|更多|上扬|正(?:向|的)?(?:费用|花费|成本|支出|金额|人民币|(?:美|欧|日)元)?(?:绝对|百分比|相对)?(?:变[化动]|增长|差额|变化率|变动率|增长率)|増加|増え|増額|伸び|上昇|引き上げ|上がっ|プラス(?:の)?(?:費用|コスト|料金|金額)?(?:絶対|パーセント|割合|相対)?(?:変化|変動|差額|変化率|増減率|成長)|\\b(?:${enIncreaseStem}|${enPositiveChangeCue}|more\\s+(?:cost|spend\\w*)|cost\\s+more|spent\\s+more|higher\\s+(?:than|growth)|fastest)\\b`,
   "i"
 )
 const decreaseDirectionPattern = new RegExp(
-  `降[低幅落]|减少|减幅|下降|下滑|回落|缩减|削减|少了|少花|变少|节约了|跌|负(?:向|的)?(?:费用|花费|成本|支出)?(?:百分比|相对)?(?:变[化动]|增长|增加|增幅|涨幅|增速|差额|变化率|变动率|增长率)|減少|減額|減っ|削減|低下|下落|下がっ|下がり|縮小|マイナス(?:の)?(?:費用|コスト|料金)?(?:パーセント|割合|相対)?(?:変化|変動|差額|変化率|増減率|増加|成長|伸び)(?:率)?|\\b(?:${enDecreaseStem}|${enNegativeChangeCue}|cost\\s+less|spent\\s+less|less\\s+than)\\b`,
+  `降[低幅落]|减少|减幅|下降|下滑|回落|缩减|削减|少了|少花|变少|节约了|跌|负(?:向|的)?(?:费用|花费|成本|支出|金额|人民币|(?:美|欧|日)元)?(?:绝对|百分比|相对)?(?:变[化动]|增长|增加|增幅|涨幅|增速|差额|变化率|变动率|增长率)|減少|減額|減っ|削減|低下|下落|下がっ|下がり|縮小|マイナス(?:の)?(?:費用|コスト|料金|金額)?(?:絶対|パーセント|割合|相対)?(?:変化|変動|差額|変化率|増減率|増加|成長|伸び)(?:率)?|\\b(?:${enDecreaseStem}|${enNegativeChangeCue}|cost\\s+less|spent\\s+less|less\\s+than)\\b`,
   "i"
 )
 const undirectedChangePattern = new RegExp(
@@ -495,7 +498,7 @@ const sortVerbPattern =
 // Allow optional "total"/"overall"/"总"/"合計"/"総" inside level-based spend
 // ranking while staying structurally disjoint from any change/growth/rate noun.
 const currentSpendPattern = new RegExp(
-  `当前(?:总)?(?:费用|花[费销]|支出|成本)|本期(?:总)?(?:费用|花[费销]|支出|成本)|最贵|(?:总)?(?:花费|费用|支出|成本)(?:最多|最高)|花得最多|現在の(?:合計|総)?費用|今期の(?:合計|総)?費用|(?:(?:合計|総)?費用|コスト|料金)(?:が|の)?(?:最も|一番)高い|\\b(?:current\\s+(?:(?:total|overall)\\s+)?(?:spend(?:ing)?|cost)${enNotLevelFollow}|spend\\s+level|most\\s+expensive|(?:highest|largest|biggest)[- ]+(?:(?:total|overall)[- ]+)?(?:spend(?:ing)?|cost)${enNotLevelFollow}|cost\\s+the\\s+most|spent\\s+the\\s+most)\\b`,
+  `当前(?:总)?(?:费用|花[费销]|支出|成本)|本期(?:总)?(?:费用|花[费销]|支出|成本)|最贵|(?:总)?(?:花费|费用|支出|成本)(?:最多|最高)|花得最多|現在の(?:合計|総)?費用|今期の(?:合計|総)?費用|(?:(?:合計|総)?費用|コスト|料金)(?:が|の)?(?:最も|一番)高い|\\b(?:current\\s+(?:(?:total|overall)\\s+)?(?:spend(?:ing)?|cost)${enNotLevelFollow}|spend\\s+level|most\\s+expensive|(?:highest|largest|biggest)[- ]+(?:(?:total|overall)[- ]+)?(?:spend(?:ing)?|cost)${enNotLevelFollow}|cost(?:s|ing)?(?:\\s+us)?\\s+the\\s+most|spent\\s+the\\s+most)\\b`,
   "i"
 )
 
@@ -524,7 +527,7 @@ const observedChangeMeasurePattern =
 // "model-c の利用量が 20% 増加しました") is a historical premise only when
 // the prompt is NOT an explicit hypothetical scenario.
 const declarativePastStatementPattern =
-  /\b(?:cost|spend|spending|usage)\s+(?:dropped|decreased|fell|increased|rose|grew|changed|went\s+up|went\s+down)\b|(?:用量|利用量|使用量)[^。！？?]{0,8}(?:上涨|增加|增长|提高|上升|减少|降低|下降|降到|减到)(?:[^。！？?]{0,12})?了|(?:利用|使用)量(?:が|は)[^。！？?]{0,16}(?:増えた|増えました|増加した|増加しました|減った|減りました|減少した|減少しました|上がった|上がりました|下がった|下がりました)(?!ら)/i
+  /\b(?:cost|spend|spending|usage)\s+(?:dropped|decreased|fell|shrank|increased|rose|grew|changed|went\s+up|went\s+down|scaled\s+(?:up|down))\b|(?:用量|利用量|使用量)[^。！？?]{0,8}(?:上涨|增加|增长|提高|上升|减少|降低|下降|降到|减到)(?:[^。！？?]{0,12})?了|(?:利用|使用)量(?:が|は)[^。！？?]{0,16}(?:増えた|増えました|増加した|増加しました|減った|減りました|減少した|減少しました|上がった|上がりました|下がった|下がりました)(?!ら)/i
 
 const futureConditionalModalPattern =
   /\b(?:would|will|could)\b|会(?:花|付|变成|达到|省|是多少)|すると|したら|すれば|になりますか/i
@@ -536,13 +539,16 @@ const explicitSavingsAskPattern =
   /\b(?:could|would|can)\s+(?:we\s+)?save\b|\b(?:could|would)\s+save\b|能省|可[以能]?节省|节约多少|節約でき/i
 
 const explicitHypotheticalCuePattern =
-  /\b(?:what\s+if|suppose|assuming|assume|hypothetical)\b|\b(?:would|will|could|can)\s+(?:we\s+)?(?:save|pay|cost|spend|be\s+charged|be\s+billed)\b|\b(?:could|would)\s+save\b|\bwith\s+\d+(?:\.\d{1,2})?\s*%\s+(?:more|less)\s+usage\b|^\s*(?:cut|reduce|decrease|lower|increase|raise|scale)\b|如果|假[设如]|要是|倘若|能省|可[以能]?节省|预计|估算|会(?:花|付|变成|达到|省|是多少)|(?:把|将)[^。！？?]{0,24}(?:用量|利用量|使用量)[^。！？?]{0,12}(?:减少|降低|削减|缩减|降[到至为]|减[到至为]|增加|提高|上涨|涨)|もし|仮に|すると|したら|すれば|場合|節約でき|見込み|推定/i
+  /\b(?:what\s+if|suppose|assuming|assume|hypothetical)\b|\b(?:would|will|could|can)\s+(?:we\s+)?(?:save|pay|cost|spend|be\s+charged|be\s+billed)\b|\bwhat\s+(?:would|will)\s+(?:it|that|this|(?:the|our|its)\s+[^?.!]{0,40}?\b(?:cost|spend(?:ing)?|bill|charge)|(?:(?:actual|estimated|new|projected|total|overall)\s+)*(?:cost|spend(?:ing)?|bill|charge))(?:\s+(?:for|of)\s+[^?.!]{1,32}?)?\s+(?:cost|be)\b|\bhow\s+much\s+(?:would|will|could)\s+(?:we|i|they|it|[\w./:@-]+)\s+(?:pay|spend|cost|save|be\s+(?:charged|billed))\b|\b(?:could|would)\s+save\b|\bwith\s+\d+(?:\.\d{1,2})?\s*%\s+(?:more|less)\s+usage\b|^\s*(?:cut|reduce|decrease|lower|increase|raise|scale)\b|如果|假[设如]|要是|倘若|能省|可[以能]?节省|预计|估算|会(?:花|付|变成|达到|省|是多少)|(?:把|将)[^。！？?]{0,24}(?:用量|利用量|使用量)[^。！？?]{0,12}(?:减少|降低|削减|缩减|降[到至为]|减[到至为]|增加|提高|上涨|涨)|もし|仮に|すると|したら|すれば|場合|節約でき|見込み|推定/i
 
 const hypotheticalFramePattern =
-  /\b(?:what\s+if|suppose|assuming|assume|hypothetical|(?:could|would|can)\s+(?:we\s+)?save|(?:could|would)\s+save)\b|\bif\s+(?:we|you|it|usage|our\s+usage|its\s+usage|the\s+usage|prices?|pricing)\b|^\s*(?:cut|reduce|decrease|lower|increase|raise|scale)\b|如果|假[设如]|要是|倘若|能省|可[以能]?节省|(?:用量|利用量|使用量)[^。！？?]{0,12}(?:减少|降低|下降|削减|缩减|降[到至为]?|减[到至为]?|上涨|增加|增长|提高|涨|增|削減|減ら|減少|増加|増や|増え|引き上げ)[^。！？?]{0,12}\d|(?:利用|使用)量(?:を|が)?\s*(?:(?:ベースライン|現在|元|今)の\s*)?\d+(?:\.\d+)?\s*%\s*(?:に(?:する|した|すれ)?|まで|削減|減ら|減少|増加|増や)|もし|仮に|すると|したら|すれば|場合|節約でき/i
+  /\b(?:what\s+if|suppose|assuming|assume|hypothetical|(?:could|would|can)\s+(?:we\s+)?save|(?:could|would)\s+save)\b|\bif\s+(?:we|you|it|usage|our\s+usage|its\s+usage|the\s+usage|prices?|pricing|(?:[^,.;:?!]{1,60}?\s+)?usage)\b|^\s*(?:cut|reduce|decrease|lower|increase|raise|scale)\b|如果|假[设如]|要是|倘若|能省|可[以能]?节省|(?:用量|利用量|使用量)[^。！？?]{0,12}(?:减少|降低|下降|削减|缩减|降[到至为]?|减[到至为]?|上涨|增加|增长|提高|涨|增|削減|減ら|減少|増加|増や|増え|引き上げ)[^。！？?]{0,12}\d|(?:利用|使用)量(?:を|が)?\s*(?:(?:ベースライン|現在|元|今)の\s*)?\d+(?:\.\d+)?\s*%\s*(?:に(?:する|した|すれ)?|まで|削減|減ら|減少|増加|増や)|もし|仮に|すると|したら|すれば|場合|節約でき/i
 
 const enPreUsageVerbConflict =
-  /(?:^|\b(?:and|or|then)\s+)(?:increase|raise|grow|boost|cut|reduce|decrease|lower|drop)\b/i
+  /(?:^|\b(?:and|or|then)\s+)(?:cuts?|reduc(?:e|es|ed)|decreas(?:e|es|ed)|lowers?|lowered|trims?|trimmed|drops?|dropped|shrinks?|shrank|increas(?:e|es|ed)|rais(?:e|es|ed)|grows?|grew|boosts?|boosted)\b/i
+
+const enPrecedingCoordinatedVerb =
+  /\b(?:cuts?|reduc(?:e|es|ed)|decreas(?:e|es|ed)|lowers?|lowered|trims?|trimmed|drops?|dropped|shrinks?|shrank|increas(?:e|es|ed)|rais(?:e|es|ed)|grows?|grew|boosts?|boosted|scal(?:e|es|ed)\s+(?:up|down))\s+(?:and|or|then)\s+$/i
 
 function parsePercentBps(raw: string): number | null {
   const match = raw.match(/^(\d{1,4})(?:\.(\d{1,2}))?$/)
@@ -606,7 +612,7 @@ function matchUsageScenario(
     " "
   )
   if (
-    /\b(?:not|never|without|double|triple|prices?|pricing|rates?|fees?)\b|n['’]t\b|不减少|不降|不增|不提高|价格|单价|翻倍|しない|せず|さず|単価|価格/i.test(
+    /\b(?:not|never|without|doubl(?:e|ed|es|ing)|tripl(?:e|ed|es|ing)|halv(?:e|ed|es|ing)|prices?|pricing|rates?|fees?)\b|n['’]t\b|不减少|不降|不增|不提高|价格|单价|翻倍|しない|せず|さず|単価|価格/i.test(
       withoutAnalyticalRates
     )
   )
@@ -615,9 +621,27 @@ function matchUsageScenario(
   const percentText = rateText + "%"
   const asksSavings = /\b(?:save|savings)\b|省多少|节省|节约|節約/i.test(phrase)
   // Allow version dots inside model IDs (e.g. gpt-4.1) while stopping at
-  // clause punctuation.
+  // clause punctuation. For pre-usage slots, also prevent a verb in an earlier
+  // relative clause (e.g. "whose spend increased the most reduces usage") from
+  // skipping across the governing usage verb.
   const enSubj = "((?:[^,.;:?!%]|\\.(?=\\w)){0,80}?)"
+  const enPreUsageForbidden =
+    "(?<![a-z0-9_/@:-])\\b(?:cuts?|reduc(?:e|es|ed)|decreas(?:e|es|ed)|lowers?|lowered|trims?|trimmed|drops?|dropped|shrinks?|shrank|shrunk|falls?|fell|increas(?:e|es|ed)|rais(?:e|es|ed)|grows?|grew|ris(?:e|es)|rose|boosts?|boosted|scal(?:e|es|ed)|brings?|brought|adds?|added|went|goes|who|whose|which|that|if|suppose)\\b(?![-/_:@][a-z0-9])"
+  const enPreUsage = `((?:(?!${enPreUsageForbidden})(?:[^,.;:?!%]|\\.(?=\\w))){0,80}?)`
   const enUsageQual = "((?:(?:total|overall|current|our|its|the)\\s+){0,2})"
+
+  const enReduceToTrans =
+    "cuts?|reduc(?:e|es|ed)|decreas(?:e|es|ed)|lowers?|lowered|trims?|trimmed|shrinks?|shrank|scal(?:e|es|ed)(?:\\s+down)?|brings?(?:\\s+down)?|brought(?:\\s+down)?|drops?|dropped"
+  const enReduceByTrans =
+    "cuts?|reduc(?:e|es|ed)|decreas(?:e|es|ed)|lowers?|lowered|trims?|trimmed|shrinks?|shrank|drops?|dropped|scal(?:e|es|ed)\\s+down|brings?\\s+down|brought\\s+down"
+  const enReduceSplit = "scal(?:e|es|ed)|brings?|brought"
+  const enReduceIntrans =
+    "drops?|dropped|decreas(?:e|es|ed)|falls?|fell|shrinks?|shrank|shrunk|goes\\s+down|went\\s+down|scal(?:e|es|ed)\\s+down|(?:is|was|were)\\s+(?:reduced|cut|lowered|decreased|trimmed|dropped|scaled\\s+down|brought\\s+down)|reduced|lowered|trimmed"
+  const enIncreaseTrans =
+    "increas(?:e|es|ed)|rais(?:e|es|ed)|grows?|grew|scal(?:e|es|ed)\\s+up|boosts?|boosted"
+  const enIncreaseSplit = "scal(?:e|es|ed)"
+  const enIncreaseIntrans =
+    "increas(?:e|es|ed)|ris(?:e|es)|rose|grows?|grew|goes\\s+up|went\\s+up|(?:is|was|were)\\s+(?:increased|raised|boosted|scaled\\s+up)|scal(?:e|es|ed)\\s+up|raised|boosted"
 
   type PatternRule = {
     re: RegExp
@@ -634,6 +658,9 @@ function matchUsageScenario(
     for (const { re, keepGroups, checkPreUsageConflictGroup } of patterns) {
       const m = re.exec(phrase)
       if (!m) continue
+      if (enPrecedingCoordinatedVerb.test(phrase.slice(0, m.index))) {
+        return null
+      }
       if (checkPreUsageConflictGroup !== undefined) {
         const pre = m[checkPreUsageConflictGroup] ?? ""
         if (
@@ -673,14 +700,14 @@ function matchUsageScenario(
   const reduceToPatterns: PatternRule[] = [
     {
       re: new RegExp(
-        `\\b(?:cut|reduce|decrease|lower|scale(?:\\s+down)?|bring(?:\\s+down)?|drop)\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:down\\s+)?to\\s+%(?:\\s+of\\s+(?:its\\s+|our\\s+|the\\s+)?(?:baseline|current(?:\\s+usage)?))?`,
+        `\\b(?:${enReduceToTrans})\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:down\\s+)?to\\s+%(?:\\s+of\\s+(?:its\\s+|our\\s+|the\\s+)?(?:baseline|current(?:\\s+usage)?))?`,
         "i"
       ),
       keepGroups: [1, 2],
     },
     {
       re: new RegExp(
-        `\\b(?:cut|reduce|decrease|lower|scale(?:\\s+down)?|bring(?:\\s+down)?|drop)\\s+(?:${enSubj}\\s+)?usage\\s+(?:down\\s+)?to\\s+%(?:\\s+of\\s+(?:its\\s+|our\\s+|the\\s+)?(?:baseline|current(?:\\s+usage)?))?`,
+        `\\b(?:${enReduceToTrans})\\s+(?:${enPreUsage}\\s+)?usage\\s+(?:down\\s+)?to\\s+%(?:\\s+of\\s+(?:its\\s+|our\\s+|the\\s+)?(?:baseline|current(?:\\s+usage)?))?`,
         "i"
       ),
       keepGroups: [1],
@@ -688,13 +715,16 @@ function matchUsageScenario(
     },
     {
       re: new RegExp(
-        `${enUsageQual}\\busage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:drops?|decreases?|falls?|is\\s+reduced|is\\s+cut|is\\s+lowered|goes\\s+down)\\s+(?:down\\s+)?to\\s+%(?:\\s+of\\s+(?:its\\s+|our\\s+|the\\s+)?(?:baseline|current(?:\\s+usage)?))?`,
+        `${enUsageQual}\\busage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:${enReduceIntrans})\\s+(?:down\\s+)?to\\s+%(?:\\s+of\\s+(?:its\\s+|our\\s+|the\\s+)?(?:baseline|current(?:\\s+usage)?))?`,
         "i"
       ),
       keepGroups: [1, 2],
     },
     {
-      re: /\busage\s+(?:drops?|decreases?|falls?|is\s+reduced|is\s+cut|is\s+lowered|goes\s+down)\s+(?:down\s+)?to\s+%(?:\s+of\s+(?:its\s+|our\s+|the\s+)?(?:baseline|current(?:\s+usage)?))?/i,
+      re: new RegExp(
+        `\\busage\\s+(?:${enReduceIntrans})\\s+(?:down\\s+)?to\\s+%(?:\\s+of\\s+(?:its\\s+|our\\s+|the\\s+)?(?:baseline|current(?:\\s+usage)?))?`,
+        "i"
+      ),
     },
     {
       re: new RegExp(
@@ -723,21 +753,21 @@ function matchUsageScenario(
     { re: /\bwith\s+%\s+more\s+usage[?.!？]?\s*$/i },
     {
       re: new RegExp(
-        `\\b(?:increase|raise|grow|scale\\s+up|boost)\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:by\\s+)?%`,
+        `\\b(?:${enIncreaseTrans})\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:by\\s+)?%`,
         "i"
       ),
       keepGroups: [1, 2],
     },
     {
       re: new RegExp(
-        `\\bscale\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+up\\s+(?:by\\s+)?%`,
+        `\\b(?:${enIncreaseSplit})\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+up\\s+(?:by\\s+)?%`,
         "i"
       ),
       keepGroups: [1, 2],
     },
     {
       re: new RegExp(
-        `\\bscale\\s+(?:${enSubj}\\s+)?usage\\s+up\\s+(?:by\\s+)?%`,
+        `\\b(?:${enIncreaseSplit})\\s+(?:${enPreUsage}\\s+)?usage\\s+up\\s+(?:by\\s+)?%`,
         "i"
       ),
       keepGroups: [1],
@@ -745,7 +775,7 @@ function matchUsageScenario(
     },
     {
       re: new RegExp(
-        `\\b(?:increase|raise|grow|scale\\s+up|add|boost)\\s+(?:${enSubj}\\s+)?usage\\s+(?:by\\s+)?%`,
+        `\\b(?:${enIncreaseTrans}|adds?|added)\\s+(?:${enPreUsage}\\s+)?usage\\s+(?:by\\s+)?%`,
         "i"
       ),
       keepGroups: [1],
@@ -753,15 +783,18 @@ function matchUsageScenario(
     },
     {
       re: new RegExp(
-        `${enUsageQual}\\busage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:increases?|rises?|grows?|goes\\s+up|is\\s+increased|is\\s+raised|scales?\\s+up)\\s+(?:by\\s+)?%`,
+        `${enUsageQual}\\busage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:${enIncreaseIntrans})\\s+(?:by\\s+)?%`,
         "i"
       ),
       keepGroups: [1, 2],
     },
     {
-      re: /\busage\s+(?:increases?|rises?|grows?|goes\s+up|is\s+increased|is\s+raised|scales?\s+up)\s+(?:by\s+)?%/i,
+      re: new RegExp(
+        `\\busage\\s+(?:${enIncreaseIntrans})\\s+(?:by\\s+)?%`,
+        "i"
+      ),
     },
-    { re: /\buse\s+%\s+more\b/i },
+    { re: /\b(?:use|uses|used)\s+%\s+more\b/i },
     {
       re: new RegExp(
         `${zhUsageQual}(?:用量|利用量|使用量)\\s*(?:上涨|增加|增长|提高|上升|多用|上调|提升|涨|增)了?\\s*%`
@@ -796,21 +829,21 @@ function matchUsageScenario(
     { re: /\bwith\s+%\s+less\s+usage[?.!？]?\s*$/i },
     {
       re: new RegExp(
-        `\\b(?:cut|reduce|decrease|lower|scale\\s+down)\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:by\\s+)?%`,
+        `\\b(?:${enReduceByTrans})\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:by\\s+)?%`,
         "i"
       ),
       keepGroups: [1, 2],
     },
     {
       re: new RegExp(
-        `\\b(?:scale|bring)\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+down\\s+(?:by\\s+)?%`,
+        `\\b(?:${enReduceSplit})\\s+${enUsageQual}usage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+down\\s+(?:by\\s+)?%`,
         "i"
       ),
       keepGroups: [1, 2],
     },
     {
       re: new RegExp(
-        `\\b(?:scale|bring)\\s+(?:${enSubj}\\s+)?usage\\s+down\\s+(?:by\\s+)?%`,
+        `\\b(?:${enReduceSplit})\\s+(?:${enPreUsage}\\s+)?usage\\s+down\\s+(?:by\\s+)?%`,
         "i"
       ),
       keepGroups: [1],
@@ -818,7 +851,7 @@ function matchUsageScenario(
     },
     {
       re: new RegExp(
-        `\\b(?:cut|reduce|decrease|lower|scale\\s+down)\\s+(?:${enSubj}\\s+)?usage\\s+(?:by\\s+)?%`,
+        `\\b(?:${enReduceByTrans})\\s+(?:${enPreUsage}\\s+)?usage\\s+(?:by\\s+)?%`,
         "i"
       ),
       keepGroups: [1],
@@ -826,15 +859,15 @@ function matchUsageScenario(
     },
     {
       re: new RegExp(
-        `${enUsageQual}\\busage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:drops?|decreases?|falls?|goes\\s+down|is\\s+reduced|is\\s+cut|is\\s+lowered)\\s+(?:by\\s+)?%`,
+        `${enUsageQual}\\busage\\s+(?:of|for|on|across)\\s+${enSubj}\\s+(?:${enReduceIntrans})\\s+(?:by\\s+)?%`,
         "i"
       ),
       keepGroups: [1, 2],
     },
     {
-      re: /\busage\s+(?:drops?|decreases?|falls?|goes\s+down|is\s+reduced|is\s+cut|is\s+lowered)\s+(?:by\s+)?%/i,
+      re: new RegExp(`\\busage\\s+(?:${enReduceIntrans})\\s+(?:by\\s+)?%`, "i"),
     },
-    { re: /\buse\s+%\s+less\b/i },
+    { re: /\b(?:use|uses|used)\s+%\s+less\b/i },
     {
       re: new RegExp(
         `${zhUsageQual}(?:用量|利用量|使用量)\\s*(?:减少|降低|下降|削减|缩减|调降|减|降)了?\\s*%`
@@ -1054,34 +1087,6 @@ function resolveScope(options: {
   return "implicit"
 }
 
-function maskModelInText(text: string, model: string): string {
-  const candidates = [model]
-  const slash = model.lastIndexOf("/")
-  if (slash >= 0 && slash < model.length - 1) {
-    candidates.push(model.slice(slash + 1))
-  }
-  const idChar = /[a-z0-9_/@:+-]/i
-  let out = text
-  for (const candidate of candidates) {
-    const lowerCandidate = candidate.toLowerCase()
-    let lowerOut = out.toLowerCase()
-    let idx = lowerOut.indexOf(lowerCandidate)
-    while (idx >= 0) {
-      const end = idx + candidate.length
-      if (
-        !idChar.test(out[idx - 1] ?? "") &&
-        !idChar.test(out[end] ?? "") &&
-        !(out[end] === "." && idChar.test(out[end + 1] ?? ""))
-      ) {
-        out = out.slice(0, idx) + " ".repeat(candidate.length) + out.slice(end)
-        lowerOut = out.toLowerCase()
-      }
-      idx = lowerOut.indexOf(lowerCandidate, end)
-    }
-  }
-  return out
-}
-
 function analyzeTargetFields(options: {
   targetText: string
   billingRoute: SpendIntent
@@ -1276,7 +1281,9 @@ export function parseCostIntent(
         (explicitSavingsAskPattern.test(normalized) ||
           asksBillingPayEarly ||
           normalized.includes("%") ||
-          /\b(?:double|triple|half|halve)\b|翻倍|减半/i.test(normalized))) ||
+          /\b(?:doubl(?:e|ed|es|ing)|tripl(?:e|ed|es|ing)|half|halv(?:e|ed|es|ing))\b|翻倍|减半/i.test(
+            normalized
+          ))) ||
       /\bhow\s+much\s+(?:could|would|can)\s+we\s+save\b.*\busage\b/i.test(
         normalized
       )
@@ -1301,7 +1308,12 @@ export function parseCostIntent(
   }
 
   const { billingRoute, asksBillingPay, asksBillingCharge } =
-    classifyBillingRoute(question, usageClause)
+    classifyBillingRoute(
+      question,
+      usageClause,
+      enSanitized,
+      asksBillingPayEarly
+    )
   const routesToCost = billingRoute === "cost" || billingRoute === "payment"
 
   const targetText = scenarioMatch
