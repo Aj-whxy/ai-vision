@@ -298,6 +298,12 @@ class DemoSampleTests(SimpleTestCase):
         delta = {model: spend["current"][model] - spend["previous"][model] for model in models}
         growth = {model: delta[model] / spend["previous"][model] for model in models}
         self.assertEqual(spend["current"]["gpt-4.1"], 0)
+        # Keep the current 24-hour total below the prior period so the
+        # falling-total spend walkthrough stays reproducible after regeneration.
+        self.assertLess(
+            sum(spend["current"].values()),
+            sum(spend["previous"].values()),
+        )
         self.assertEqual(max(models, key=lambda model: spend["current"][model]), "gpt-4o-mini")
         self.assertEqual(max(models, key=delta.__getitem__), "gpt-4o-mini")
         self.assertEqual(min(models, key=delta.__getitem__), "gpt-4.1")
@@ -375,12 +381,19 @@ class DemoSampleTests(SimpleTestCase):
             },
             {"model_routing", "tool_approval"},
         )
-        report = values(by_name["Draft the release readiness report"])["langfuse.observation.output"]
+        report = json.loads(
+            values(by_name["Draft the release readiness report"])["langfuse.observation.output"]
+        )[0]["content"]
         self.assertIn("# Orion release readiness", report)
-        self.assertIn("| Check | Result | Evidence |", report)
+        self.assertIn("10 GiB/day × 30 days = 300 GiB", report)
+        self.assertIn("policy-verifier", report)
+        self.assertIn("verified retention requirement", report)
         page = json.loads(values(by_name["publish_status_page"])["gen_ai.tool.call.arguments"])["html"]
         self.assertTrue(page.startswith("<!doctype html>"))
+        self.assertIn("Required vs. reserved capacity", page)
+        self.assertIn("Verification → Approval → Reservation", page)
         self.assertNotIn("<script", page.lower())
+        self.assertNotIn("javascript:", page.lower())
         self.assertNotIn("http", page.lower())
 
     def test_each_anchored_batch_has_an_isolated_comparison_scene(self):

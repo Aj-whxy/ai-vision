@@ -1116,29 +1116,105 @@ description: Confirm retention and archive capacity before a storage rollout.
 
 _RELEASE_REPORT = """# Orion release readiness
 
-| Check | Result | Evidence |
-| --- | --- | --- |
-| Retention window | Pass | policy-orion keeps application audit logs for 30 days |
-| Archive capacity | Reserved | 300 GiB in capacity_registry |
-| Quota approval | Allowed | policy-engine, confidence 0.94 |
+**Decision:** Ready for rollout — 300 GiB reserved (`reservation-orion-300`).
 
-Reserve **300 GiB** for Orion's rollout: 10 GiB per day for the 30-day retention window.
+- **Capacity:** `10 GiB/day × 30 days = 300 GiB`
+- **Verifier evidence:** `policy-verifier` checked `capacity-checklist` against `policy-orion` (30-day retention for application audit logs).
+- **Approval reason:** `policy-engine` auto-approved (confidence 0.94) because the reservation matches the verified retention requirement.
 """
 
-# A compact static page: no scripts, external resources or binary assets.
+# A compact, offline visual status report: no scripts, external URLs or binary assets.
 _RELEASE_HTML = (
     '<!doctype html><html lang="en"><head><meta charset="utf-8">'
     "<title>Orion release readiness</title><style>"
-    "body{font-family:system-ui,sans-serif;margin:24px;color:#1f2937}"
-    "table{border-collapse:collapse}th,td{border:1px solid #d1d5db;padding:6px 10px;text-align:left}"
-    ".pass{color:#047857;font-weight:600}</style></head><body>"
-    "<h1>Orion release readiness</h1>"
-    "<p>Reserve <strong>300 GiB</strong> for the 30-day retention window.</p>"
-    "<table><tr><th>Check</th><th>Result</th></tr>"
-    '<tr><td>Retention window</td><td class="pass">Pass</td></tr>'
-    '<tr><td>Archive capacity</td><td class="pass">Reserved</td></tr>'
-    '<tr><td>Quota approval</td><td class="pass">Allowed</td></tr>'
-    "</table></body></html>"
+    "*{box-sizing:border-box}"
+    "body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:28px 24px;"
+    "background:#f8fafc;color:#0f172a;line-height:1.5}"
+    "main{max-width:760px;margin:0 auto;display:grid;gap:18px}"
+    ".card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px 22px}"
+    ".top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:12px}"
+    ".eyebrow{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;"
+    "color:#475569;margin:0 0 4px}"
+    "h1{font-size:22px;margin:0}h2{font-size:15px;margin:0 0 14px;color:#0f172a}"
+    ".badge{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;"
+    "font-weight:600;background:#ecfdf5;color:#047857;border:1px solid #a7f3d0}"
+    ".meta{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:12px;font-size:13px;color:#475569}"
+    ".meta code,.step code{background:#f1f5f9;padding:1px 6px;border-radius:4px;"
+    "color:#0f172a;font-size:12px}"
+    ".stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));"
+    "gap:10px;margin-bottom:16px}"
+    ".stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px}"
+    ".stat span{display:block;font-size:11px;color:#64748b;text-transform:uppercase;"
+    "letter-spacing:.04em}"
+    ".stat strong{font-size:18px;color:#0f172a}.stat .ok{color:#047857}"
+    ".bars{display:grid;gap:12px}.bar-row{display:grid;gap:6px}"
+    ".bar-head{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;font-size:13px}"
+    ".bar-head small{color:#64748b}"
+    ".track{height:12px;background:#e2e8f0;border-radius:999px;overflow:hidden}"
+    ".fill-req{height:100%;width:100%;background:#334155;border-radius:999px}"
+    ".fill-res{height:100%;width:100%;background:#059669;border-radius:999px}"
+    ".flow{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 14px;"
+    "font-size:12px;font-weight:600;color:#475569}"
+    ".pill{padding:3px 10px;border-radius:999px;background:#ecfdf5;color:#047857;"
+    "border:1px solid #a7f3d0}"
+    ".timeline{list-style:none;margin:0;padding:0;display:grid;gap:10px}"
+    ".step{display:grid;grid-template-columns:28px 1fr;gap:12px;align-items:start;"
+    "background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px}"
+    ".step-num{width:28px;height:28px;border-radius:999px;background:#ecfdf5;color:#047857;"
+    "border:1px solid #a7f3d0;display:flex;align-items:center;justify-content:center;"
+    "font-size:12px;font-weight:700}"
+    ".step-title{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:14px;"
+    "font-weight:600;margin:0 0 4px}"
+    ".tag{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;"
+    "background:#e2e8f0;color:#334155}"
+    ".tag-ok{background:#ecfdf5;color:#047857}"
+    ".step p{margin:0;font-size:13px;color:#475569}"
+    "</style></head><body><main>"
+    '<header class="card"><div class="top"><div>'
+    '<p class="eyebrow">Release status report</p>'
+    "<h1>Orion release readiness</h1></div>"
+    '<span class="badge">Ready · 300 / 300 GiB reserved</span></div>'
+    '<div class="meta">'
+    "<span>Policy: <code>policy-orion</code></span>"
+    "<span>Retention: <strong>30 days</strong> (application audit logs)</span>"
+    "<span>Reservation: <code>reservation-orion-300</code></span>"
+    "</div></header>"
+    '<section class="card"><h2>Required vs. reserved capacity</h2>'
+    '<div class="stats">'
+    '<div class="stat"><span>Required</span><strong>300 GiB</strong></div>'
+    '<div class="stat"><span>Reserved</span><strong class="ok">300 GiB</strong></div>'
+    '<div class="stat"><span>Shortfall</span><strong class="ok">0 GiB</strong></div>'
+    '<div class="stat"><span>Daily rate</span><strong>10 GiB/day</strong></div>'
+    '</div><div class="bars">'
+    '<div class="bar-row"><div class="bar-head"><strong>Required capacity</strong>'
+    "<small>10 GiB/day × 30 days = 300 GiB</small></div>"
+    '<div class="track"><div class="fill-req"></div></div></div>'
+    '<div class="bar-row"><div class="bar-head"><strong>Reserved capacity</strong>'
+    "<small>300 GiB in capacity_registry (100% covered)</small></div>"
+    '<div class="track"><div class="fill-res"></div></div></div>'
+    "</div></section>"
+    '<section class="card"><h2>Verification → Approval → Reservation</h2>'
+    '<div class="flow">'
+    '<span class="pill">1. Verification</span><span>→</span>'
+    '<span class="pill">2. Approval</span><span>→</span>'
+    '<span class="pill">3. Reservation</span></div>'
+    '<ol class="timeline">'
+    '<li class="step"><div class="step-num">1</div><div>'
+    '<div class="step-title">Verification <span class="tag">policy-verifier</span> '
+    '<span class="tag tag-ok">Passed</span></div>'
+    "<p>Read <code>capacity-checklist</code> and confirmed <code>policy-orion</code> "
+    "keeps application audit logs for 30 days (300 GiB required).</p></div></li>"
+    '<li class="step"><div class="step-num">2</div><div>'
+    '<div class="step-title">Approval <span class="tag">policy-engine</span> '
+    '<span class="tag tag-ok">Auto-approved · 0.94</span></div>'
+    "<p>Approved <code>capacity_registry.reserve_quota</code> because the reservation "
+    "matches the verified retention requirement.</p></div></li>"
+    '<li class="step"><div class="step-num">3</div><div>'
+    '<div class="step-title">Reservation <span class="tag">capacity_registry</span> '
+    '<span class="tag tag-ok">Reserved</span></div>'
+    "<p>Reserved 300 GiB in the encrypted archive under "
+    "<code>reservation-orion-300</code>.</p></div></li>"
+    "</ol></section></main></body></html>"
 )
 
 
