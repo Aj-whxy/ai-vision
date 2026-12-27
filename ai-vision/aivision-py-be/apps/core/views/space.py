@@ -155,26 +155,39 @@ class SpaceDetailView(APIView):
         category=SpaceOperationLog.CATEGORY_SPACE_INFO_CHANGE,
         action="update_space",
     )
+    @transaction.atomic
     def patch(self, request, space_id):
         ctx = require_space_permission(
             user=request.user,
             space_id=space_id,
             permission=SPACE_SETTINGS_MANAGE,
+            lock=True,
         )
         if "type" in request.data:
             return _error("SPACE_TYPE_IMMUTABLE", status=422)
+        old_name = ctx.space.name
         fields = []
         if "name" in request.data:
             name = str(request.data.get("name") or "").strip()
             if not name or len(name) > 128:
                 return _error("INVALID_SPACE_NAME", status=422)
-            ctx.space.name = name
-            fields.append("name")
+            if name != old_name:
+                ctx.space.name = name
+                fields.append("name")
         if "description" in request.data:
-            ctx.space.description = str(request.data.get("description") or "")[:512]
-            fields.append("description")
+            description = str(request.data.get("description") or "")[:512]
+            if description != ctx.space.description:
+                ctx.space.description = description
+                fields.append("description")
         if fields:
             ctx.space.save(update_fields=[*fields, "gmt_modified"])
+            # Both columns are searchable. Only renames carry a previous name.
+            request.op_log = {
+                "target_display": ctx.space.name,
+                "detail": old_name if "name" in fields else "",
+            }
+        else:
+            request.op_log = []
         return success_response(_space_dto(ctx.space, ctx.membership))
 
 
@@ -416,7 +429,7 @@ class SpaceSettingsView(APIView):
         return success_response(data)
 
     def patch(self, request, space_id):
-        return SpaceDetailView().patch(request, space_id)
+        return SpaceDetailView().patch(request, space_id=space_id)
 
 
 class SpaceOwnerTransferView(APIView):
