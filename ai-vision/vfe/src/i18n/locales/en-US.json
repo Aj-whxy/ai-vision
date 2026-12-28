@@ -7703,7 +7703,7 @@
       "assistantDrivers": "Select “{{driversAction}}” to see which model added the most simulated spend (gpt-4o-mini).",
       "assistantGrowth": "Next, select “{{growthAction}}” to rank models by growth rate instead (gpt-4.1-mini).",
       "assistantSavings": "Select “{{savingsAction}}” at this point on gpt-4.1-mini to estimate savings (gpt-4.1 has no current calls, so a usage cut does not apply there).",
-      "assistantCurrentPeriod": "You switched to the previous period. Return to the current period (“{{currentAction}}”) and re-run the growth ranking before estimating 20% savings on gpt-4.1-mini.",
+      "assistantCurrentPeriod": "You switched to the previous period. Select “{{currentAction}}” to return to the current period, then re-run the model ranking to continue.",
       "assistantDone": "You completed the local cost sequence without a model key. Next, open the legacy-gateway trace separately to see how unreported usage stays unknown outside the priced scene.",
       "skillShortfall": "The retention-audit Skill itself succeeded, so check the output below: the capacity check fails with an 18 GiB shortfall (168 GiB required, 150 GiB reserved).",
       "demoSelectSkillSpan": "Select the retention-audit span to inspect its 18 GiB capacity shortfall.",

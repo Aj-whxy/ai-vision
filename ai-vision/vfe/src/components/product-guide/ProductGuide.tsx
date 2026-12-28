@@ -192,6 +192,7 @@ function GuideSession({
   const [savingChoice, setSavingChoice] = useState(false)
   const [revision, setRevision] = useState(0)
   const previousFocus = useRef<HTMLElement | null>(null)
+  const guidedDiagnosisRuns = useRef(new Set<string>())
   const update = (next: GuideProgress) => {
     setStored({ key: storageKey, scope: identityScope, progress: next })
     if (storageKey) saveGuideProgress(storageKey, next)
@@ -220,11 +221,31 @@ function GuideSession({
       demo: { ...demo, evidenceSpanId: spanId },
     })
   }
+  const registerGuidedDiagnosisRun = (
+    requestId: string,
+    diagnoserUuid: string,
+    traceIds: readonly string[]
+  ) => {
+    if (
+      !storageKey ||
+      !active ||
+      !demo ||
+      !requestId ||
+      !["chooseDiagnoser", "run", "result"].includes(step) ||
+      demo.ruleUuid !== diagnoserUuid ||
+      !traceIds.includes(demo.traceId)
+    )
+      return
+    guidedDiagnosisRuns.current.add(`${storageKey}:${requestId}`)
+  }
   const recordDiagnosisQualityUrl = (
     traceIds: readonly string[],
-    url: string
+    url: string,
+    requestId: string
   ) => {
-    if (!storageKey || !url.startsWith("/badcase?")) return
+    if (!storageKey || !requestId || !url.startsWith("/badcase?")) return
+    if (!guidedDiagnosisRuns.current.delete(`${storageKey}:${requestId}`))
+      return
     const latest = readGuideProgress(storageKey) ?? progress
     if (!latest?.demo || !traceIds.includes(latest.demo.traceId)) return
     const next: GuideProgress = {
@@ -342,6 +363,7 @@ function GuideSession({
   }
   const skip = async () => {
     if (!(await saveWelcomeChoice())) return
+    guidedDiagnosisRuns.current.clear()
     // Agent changes can leave an active copy behind on the previous scope.
     if (user) dismissActiveGuideProgress(user.user_uuid)
     if (active) {
@@ -352,6 +374,7 @@ function GuideSession({
   const start = async (restart = false) => {
     previousFocus.current = document.activeElement as HTMLElement
     if (!(await saveWelcomeChoice())) return
+    if (restart) guidedDiagnosisRuns.current.clear()
     const resume =
       !restart &&
       (progress?.status === "paused" || progress?.status === "active")
@@ -486,6 +509,7 @@ function GuideSession({
       refetchType: "none",
     })
     clearResultCache()
+    guidedDiagnosisRuns.current.clear()
     const demoState: NonNullable<GuideProgress["demo"]> = {
       traceId: receipt.trace_id,
       ruleUuid: receipt.diagnoser_uuid,
@@ -754,6 +778,14 @@ function GuideSession({
       assistantRankMode === "growth"
     )
       next = "assistantSavings"
+    if (
+      step === "assistantGrowth" &&
+      assistantReady &&
+      assistantTurns >= 1 &&
+      !assistantRankMode &&
+      (assistantTopic === "savings" || assistantPeriod !== "previous")
+    )
+      next = "assistantDrivers"
     if (
       step === "assistantSavings" &&
       assistantReady &&
@@ -1116,17 +1148,45 @@ function GuideSession({
       message = "assistantTotals"
       action = "next"
     } else if (step === "assistantDrivers") {
-      target =
-        visiblePromptButton(t("traceAssistant.costQA.askDrivers")) ??
-        visible('[data-testid="aggregate-prompts"]') ??
-        assistantCost
-      message = "assistantDrivers"
+      const driversPrompt = visiblePromptButton(
+        t("traceAssistant.costQA.askDrivers")
+      )
+      const currentPrompt = visiblePromptButton(
+        t("traceAssistant.costQA.askTotal")
+      )
+      if (!driversPrompt && currentPrompt) {
+        target = currentPrompt
+        message = "assistantCurrentPeriod"
+      } else {
+        target =
+          driversPrompt ??
+          visible('[data-testid="aggregate-prompts"]') ??
+          assistantCost
+        message = "assistantDrivers"
+      }
     } else if (step === "assistantGrowth") {
-      target =
-        visiblePromptButton(t("traceAssistant.costQA.askByGrowth")) ??
-        visible('[data-testid="aggregate-prompts"]') ??
-        assistantCost
-      message = "assistantGrowth"
+      const growthPrompt = visiblePromptButton(
+        t("traceAssistant.costQA.askByGrowth")
+      )
+      const currentPrompt = visiblePromptButton(
+        t("traceAssistant.costQA.askTotal")
+      )
+      const driversPrompt = visiblePromptButton(
+        t("traceAssistant.costQA.askDrivers")
+      )
+      if (!growthPrompt && currentPrompt) {
+        target = currentPrompt
+        message = "assistantCurrentPeriod"
+      } else if (!growthPrompt && driversPrompt) {
+        target = driversPrompt
+        message = "assistantDrivers"
+      } else {
+        target =
+          growthPrompt ??
+          visible('[data-testid="aggregate-prompts"]') ??
+          assistantCost
+        message = "assistantGrowth"
+      }
     } else if (step === "assistantSavings") {
       if (assistantPeriod === "previous") {
         target =
@@ -1135,11 +1195,22 @@ function GuideSession({
           assistantCost
         message = "assistantCurrentPeriod"
       } else {
-        target =
-          visiblePromptButton(t("traceAssistant.costQA.askSavings")) ??
-          visible('[data-testid="aggregate-prompts"]') ??
-          assistantCost
-        message = "assistantSavings"
+        const savingsPrompt = visiblePromptButton(
+          t("traceAssistant.costQA.askSavings")
+        )
+        const driversPrompt = visiblePromptButton(
+          t("traceAssistant.costQA.askDrivers")
+        )
+        if (!savingsPrompt && driversPrompt) {
+          target = driversPrompt
+          message = "assistantDrivers"
+        } else {
+          target =
+            savingsPrompt ??
+            visible('[data-testid="aggregate-prompts"]') ??
+            assistantCost
+          message = "assistantSavings"
+        }
       }
     } else if (step === "assistantDone") {
       target = lastVisible('[data-testid="aggregate-answer"]') ?? assistantCost
@@ -1219,6 +1290,9 @@ function GuideSession({
           if (!documentPreviews && callListCollapsed) {
             target = callListToggle
             message = "subagentExpandCallList"
+          } else if (callListToggle && !callListCollapsed && treeResults) {
+            target = treeResults
+            message = "subagentPreviews"
           } else {
             target =
               documentPreviews ??
@@ -1437,6 +1511,7 @@ function GuideSession({
         browse: () => void browse(),
         openDemo,
         openRuleEvidence,
+        registerGuidedDiagnosisRun,
         recordDiagnosisQualityUrl,
         resumable: progress?.status === "paused",
       }}
@@ -1835,6 +1910,16 @@ function Spotlight({
   let left = Math.max(12, innerWidth - width - 16)
   let top = bottom
   if (focus && focus.right > focus.left && focus.bottom > focus.top) {
+    const detailRoot = target?.closest('[data-testid="native-trace-detail"]')
+    const detailCallListToggle = detailRoot?.querySelector<HTMLElement>(
+      '[data-testid="trace-call-list-toggle"]'
+    )
+    const toggleBounds =
+      detailCallListToggle && detailCallListToggle !== target
+        ? visibleTargetRect(detailCallListToggle)
+        : null
+    const hasToggle =
+      !!toggleBounds && toggleBounds.width > 0 && toggleBounds.height > 0
     // Highlight the current control, but leave the import dialog's other
     // controls reachable by placing the card outside it whenever there is room.
     const dialogBounds = importDialog && visibleTargetRect(importDialog)
@@ -1854,6 +1939,22 @@ function Spotlight({
       12,
       Math.min(innerWidth - width - 12, placement.right - width)
     )
+    const overlapSpan = (
+      y: number,
+      spanTop: number,
+      spanBottom: number,
+      pad = 0
+    ) =>
+      Math.max(
+        0,
+        Math.min(y + height, spanBottom + pad) - Math.max(y, spanTop - pad)
+      )
+    const toggleOverlap = (y: number, cardLeft: number) =>
+      hasToggle &&
+      toggleBounds.left < cardLeft + width &&
+      toggleBounds.right > cardLeft
+        ? overlapSpan(y, toggleBounds.top, toggleBounds.bottom, 6)
+        : 0
     if (
       innerHeight - placement.bottom >= height + 22 &&
       (!preferAbove || !fitsAbove)
@@ -1868,9 +1969,42 @@ function Spotlight({
       left = placement.right + 12
       top = Math.max(12, Math.min(bottom, placement.top))
     } else {
-      const overlap = (y: number) =>
-        Math.max(0, Math.min(y + height, focus.bottom) - Math.max(y, focus.top))
+      const overlap = (y: number) => overlapSpan(y, focus.top, focus.bottom)
       if (overlap(12) < overlap(bottom)) top = 12
+    }
+    // Keep the mobile call-list toggle and the focused element unobstructed whenever
+    // another vertical position clears both (including above the toggle in the header).
+    if (
+      hasToggle &&
+      (toggleOverlap(top, left) > 0 ||
+        overlapSpan(top, focus.top, focus.bottom) > 0)
+    ) {
+      const candidates = [
+        placement.bottom + 12,
+        placement.top - height - 12,
+        toggleBounds.top - height - 12,
+        toggleBounds.bottom + 12,
+        12,
+        bottom,
+      ].filter((y) => y >= 12 && y <= bottom)
+      if (candidates.length) {
+        let best = top
+        let bestToggle = toggleOverlap(best, left)
+        let bestFocus = overlapSpan(best, focus.top, focus.bottom)
+        for (const candidate of candidates) {
+          const nextToggle = toggleOverlap(candidate, left)
+          const nextFocus = overlapSpan(candidate, focus.top, focus.bottom)
+          if (
+            nextToggle < bestToggle ||
+            (nextToggle === bestToggle && nextFocus < bestFocus)
+          ) {
+            best = candidate
+            bestToggle = nextToggle
+            bestFocus = nextFocus
+          }
+        }
+        top = best
+      }
     }
     // Keep the trace mode switch and the expanded call's status row visible.
     const callRow = target?.matches(
@@ -1878,9 +2012,9 @@ function Spotlight({
     )
       ? target.closest("tr")?.previousElementSibling
       : null
-    const modeSwitch = target
-      ?.closest('[data-testid="native-trace-detail"]')
-      ?.querySelector<HTMLElement>('[data-testid="trace-content-modes"]')
+    const modeSwitch = detailRoot?.querySelector<HTMLElement>(
+      '[data-testid="trace-content-modes"]'
+    )
     const importFooter = importDialog?.querySelector<HTMLElement>(
       '[data-slot="dialog-footer"]'
     )
@@ -1900,7 +2034,11 @@ function Spotlight({
       controls.bottom > top
     ) {
       const above = controls.top - height - 12
-      if (above >= 12 && (importFooter || above + height + 12 <= focus.top))
+      if (
+        above >= 12 &&
+        toggleOverlap(above, left) === 0 &&
+        (importFooter || above + height + 12 <= focus.top)
+      )
         top = above
     }
   }

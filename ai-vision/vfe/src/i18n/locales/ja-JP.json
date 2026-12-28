@@ -7703,7 +7703,7 @@
       "assistantDrivers": "「{{driversAction}}」を選び、費用増加額が最大のモデル（gpt-4o-mini）を確認します。",
       "assistantGrowth": "次に「{{growthAction}}」を選び、増加率順の上位モデル（gpt-4.1-mini）を確認します。",
       "assistantSavings": "この時点で gpt-4.1-mini に対して「{{savingsAction}}」を選び削減額を見積もります（gpt-4.1 は当期呼び出しが 0 のため、削減試算は適用できません）。",
-      "assistantCurrentPeriod": "前期に切り替わっています。先に「{{currentAction}}」で当期に戻し、増加率順で並べ替えてから gpt-4.1-mini の 20% 削減額を見積もってください。",
+      "assistantCurrentPeriod": "前期に切り替わっています。先に「{{currentAction}}」で当期に戻してから、モデル別の並べ替えをやり直して続けてください。",
       "assistantDone": "モデルキーなしでローカル費用分析の一連の流れを完了しました。次に旧ゲートウェイのトレースを個別に開き、未報告の使用量が不明のまま表示される点を確認できます。",
       "skillShortfall": "retention-audit Skill 自体の実行は完了していますが、下の出力を確認してください。容量チェックが不合格で、18 GiB 不足しています（必要 168 GiB、確保済み 150 GiB）。",
       "demoSelectSkillSpan": "retention-audit スパンを選択して、18 GiB の容量不足出力を確認してください。",

@@ -71,6 +71,7 @@ export type FixtureState = {
   }>
   diagnoseStatsStatus?: number
   diagnoseStatsSignalOnly?: boolean
+  extraRuleOption?: boolean
   detailError?: boolean
   partialTrace?: boolean
   metricsError?: boolean
@@ -1585,29 +1586,46 @@ export function guideFixture(
     return ok({ items: [] })
   if (path.endsWith("/diagnose/datasets/dataset-a") && method === "GET")
     return ok({ uuid: "dataset-a", spec: {} })
-  if (path.endsWith("/diagnose/jobs") && method === "GET")
-    return ok({
-      items: [
-        {
-          uuid: "job-a",
-          name: "Quick diagnosis",
-          status: "enabled",
-          trigger_type: "manual",
-          agent_uuid: guideAgent,
-          space_uuid: guideSpace,
-          diagnoser_uuids: ["rule-a"],
-          spec: {},
-        },
-      ],
-      total: 1,
-    })
+  if (path.endsWith("/diagnose/datasets/dataset-b") && method === "GET")
+    return ok({ uuid: "dataset-b", spec: {} })
+  if (path.endsWith("/diagnose/jobs") && method === "GET") {
+    const items = [
+      {
+        uuid: "job-a",
+        name: "Quick diagnosis",
+        status: "enabled",
+        trigger_type: "manual",
+        agent_uuid: guideAgent,
+        space_uuid: guideSpace,
+        diagnoser_uuids: ["rule-a"],
+        spec: {},
+      },
+      ...(state.extraRuleOption
+        ? [
+            {
+              uuid: "job-b",
+              name: "Separate diagnosis",
+              status: "enabled",
+              trigger_type: "manual",
+              agent_uuid: guideAgent,
+              space_uuid: guideSpace,
+              diagnoser_uuids: ["rule-b"],
+              spec: {},
+            },
+          ]
+        : []),
+    ]
+    return ok({ items, total: items.length })
+  }
   if (path.endsWith("/diagnose/stats") && method === "GET") {
     if (state.diagnoseStatsStatus && state.diagnoseStatsStatus !== 200)
       return {
         status: state.diagnoseStatsStatus,
         body: { code: state.diagnoseStatsStatus, message: "Stats unavailable" },
       }
-    const signalOnly = state.diagnoseStatsSignalOnly === true
+    const isSecondBatch =
+      query.get("job_uuid") === "job-b" || query.get("task_uuid") === "task-b"
+    const signalOnly = state.diagnoseStatsSignalOnly === true || isSecondBatch
     return ok({
       categories: [
         { id: "outcome", name: "outcome" },
@@ -1617,7 +1635,7 @@ export function guideFixture(
       ],
       tasks: [
         {
-          task_uuid: "task-a",
+          task_uuid: isSecondBatch ? "task-b" : "task-a",
           time: now,
           target_type: "trace",
           target_count: 1,
@@ -1633,34 +1651,68 @@ export function guideFixture(
                 id: "process",
                 name: "process",
                 score: signalOnly ? null : 0,
-                diagnosers: [
-                  {
-                    uuid: "rule-a",
-                    key: "tool_success",
-                    name: "工具执行结果",
-                    builtin_key: "tool_success",
-                    version: "3.0.0",
-                    revision: "1.6.0",
-                    digest: "tool-success-v3-digest",
-                    weight: 1,
-                    score: signalOnly ? null : 0,
-                    score_role: signalOnly ? "signal" : "quality",
-                    metrics: [
+                diagnosers: isSecondBatch
+                  ? []
+                  : [
                       {
-                        id: "tool_success_rate",
-                        name: "tool_success_rate",
-                        total: 1,
-                        good: 0,
-                        bad: 1,
-                        failed: 0,
-                        skipped: 0,
-                        score: 0,
+                        uuid: "rule-a",
+                        key: "tool_success",
+                        name: "工具执行结果",
+                        builtin_key: "tool_success",
+                        version: "3.0.0",
+                        revision: "1.6.0",
+                        digest: "tool-success-v3-digest",
+                        weight: 1,
+                        score: signalOnly ? null : 0,
+                        score_role: signalOnly ? "signal" : "quality",
+                        metrics: [
+                          {
+                            id: "tool_success_rate",
+                            name: "tool_success_rate",
+                            total: 1,
+                            good: 0,
+                            bad: 1,
+                            failed: 0,
+                            skipped: 0,
+                            score: 0,
+                          },
+                        ],
                       },
                     ],
-                  },
-                ],
               },
-              { id: "safety", name: "safety", score: null, diagnosers: [] },
+              {
+                id: "safety",
+                name: "safety",
+                score: null,
+                diagnosers: isSecondBatch
+                  ? [
+                      {
+                        uuid: "rule-b",
+                        key: "risky_operation_notice",
+                        name: "Risky Operation Notice",
+                        builtin_key: "risky_operation_notice",
+                        version: "3.0.0",
+                        revision: "1.0.0",
+                        digest: "risky-op-v3-digest",
+                        weight: 1,
+                        score: null,
+                        score_role: "signal",
+                        metrics: [
+                          {
+                            id: "risky_operation_rate",
+                            name: "risky_operation_rate",
+                            total: 1,
+                            good: 0,
+                            bad: 0,
+                            failed: 0,
+                            skipped: 1,
+                            score: null,
+                          },
+                        ],
+                      },
+                    ]
+                  : [],
+              },
               { id: "system", name: "system", score: null, diagnosers: [] },
             ],
           },
@@ -1672,39 +1724,70 @@ export function guideFixture(
     return ok({
       can_execute: !state.denied,
       denial_reason: state.denied ? "QUICK_PERMISSION_DENIED" : null,
-      diagnosers: (state.diagnoseModes ?? ["rule"]).map((mode) => ({
-        uuid: `${mode}-a`,
-        name: "Tool call success",
-        description: "Built-in tool success rule",
-        type: "builtin",
-        mode,
-        version: "1",
-        category: "system",
-        is_specialist: false,
-        selectable: true,
-        unavailable_reason: null,
-        builtin_key: mode === "rule" ? "tool_success" : null,
-        canonical_variant: null,
-        executor: mode === "rule" ? "tool_success" : "llm",
-      })),
+      diagnosers: [
+        ...(state.diagnoseModes ?? ["rule"]).map((mode) => ({
+          uuid: `${mode}-a`,
+          name: "Tool call success",
+          description: "Built-in tool success rule",
+          type: "builtin",
+          mode,
+          version: "1",
+          category: "system",
+          is_specialist: false,
+          selectable: true,
+          unavailable_reason: null,
+          builtin_key: mode === "rule" ? "tool_success" : null,
+          canonical_variant: null,
+          executor: mode === "rule" ? "tool_success" : "llm",
+        })),
+        ...(state.extraRuleOption
+          ? [
+              {
+                uuid: "rule-b",
+                name: "Risky Operation Notice",
+                description: "Built-in risky operation check",
+                type: "builtin",
+                mode: "rule",
+                version: "1",
+                category: "safety",
+                is_specialist: false,
+                selectable: true,
+                unavailable_reason: null,
+                builtin_key: "risky_operation_notice",
+                canonical_variant: null,
+                executor: "risky_operation_notice",
+              },
+            ]
+          : []),
+      ],
       limits: { max_traces: 10, max_diagnosers: 1 },
     })
   if (path.endsWith("/diagnose/runs") && method === "POST") {
     state.runs++
     state.requestId = String(body?.request_id)
     state.submittedDiagnoser = String(body?.diagnoser_uuid)
+    const secondBatch =
+      state.extraRuleOption &&
+      (state.runs > 1 || state.submittedDiagnoser === "rule-b")
     return ok({
       state: "accepted",
       request_id: body?.request_id,
-      dataset_uuid: "dataset-a",
-      job_uuid: "job-a",
-      task_uuid: "task-a",
+      dataset_uuid: secondBatch ? "dataset-b" : "dataset-a",
+      job_uuid: secondBatch ? "job-b" : "job-a",
+      task_uuid: secondBatch ? "task-b" : "task-a",
     })
   }
-  if (path.endsWith("/diagnose/tasks/task-a"))
+  if (
+    path.endsWith("/diagnose/tasks/task-a") ||
+    path.endsWith("/diagnose/tasks/task-b")
+  ) {
+    const isTaskB = path.endsWith("/diagnose/tasks/task-b")
+    const diagnoserId = isTaskB
+      ? (state.submittedDiagnoser ?? "rule-b")
+      : (state.submittedDiagnoser ?? "rule-a")
     return ok({
-      uuid: "task-a",
-      job_uuid: "job-a",
+      uuid: isTaskB ? "task-b" : "task-a",
+      job_uuid: isTaskB ? "job-b" : "job-a",
       status: state.running ? "running" : "succeeded",
       quick_run: {
         request_id: state.requestId,
@@ -1723,16 +1806,18 @@ export function guideFixture(
       msg: "",
       definition_source: "task_snapshot",
       diagnoser_definitions: {
-        [state.submittedDiagnoser ?? "rule-a"]: {
-          uuid: state.submittedDiagnoser ?? "rule-a",
-          key: "tool_success",
-          name: "工具执行结果",
+        [diagnoserId]: {
+          uuid: diagnoserId,
+          key: isTaskB ? "risky_operation_notice" : "tool_success",
+          name: isTaskB ? "Risky Operation Notice" : "工具执行结果",
           version: "3.0.0",
           revision: "1.6.0",
-          digest: "tool-success-v3-digest",
+          digest: isTaskB ? "risky-op-v3-digest" : "tool-success-v3-digest",
           weight: 1,
-          score_role: "quality",
-          metrics: [{ name: "tool_success_rate" }],
+          score_role: isTaskB ? "signal" : "quality",
+          metrics: [
+            { name: isTaskB ? "risky_operation_rate" : "tool_success_rate" },
+          ],
         },
       },
       stats: {
@@ -1740,23 +1825,49 @@ export function guideFixture(
         source_complete: true,
         source: { total: 1 },
         diagnosers: {
-          [state.submittedDiagnoser ?? "rule-a"]: {
-            tool_success_rate: { total: 1, good: 0, bad: 1, failed: 0 },
+          [diagnoserId]: {
+            [isTaskB ? "risky_operation_rate" : "tool_success_rate"]: {
+              total: 1,
+              good: isTaskB ? 1 : 0,
+              bad: isTaskB ? 0 : 1,
+              failed: 0,
+            },
           },
         },
       },
       gmt_create: now,
       gmt_modified: now,
     })
-  if (path.endsWith("/diagnose/records"))
+  }
+  if (path.endsWith("/diagnose/records")) {
+    const isTaskB = query.get("task_uuid") === "task-b"
+    const item = isTaskB
+      ? {
+          ...record,
+          uuid: "record-b",
+          job_uuid: "job-b",
+          task_uuid: "task-b",
+          diagnoser_uuid: state.submittedDiagnoser ?? "rule-b",
+        }
+      : record
     return ok({
-      items: state.recordsMissing ? [] : [record],
+      items: state.recordsMissing ? [] : [item],
       total: state.recordsMissing ? 0 : 1,
     })
-  if (path.endsWith("/diagnose/records/record-a"))
+  }
+  if (
+    path.endsWith("/diagnose/records/record-a") ||
+    path.endsWith("/diagnose/records/record-b")
+  ) {
+    const isRecordB = path.endsWith("/diagnose/records/record-b")
     return ok({
       ...record,
-      diagnoser_uuid: state.submittedDiagnoser ?? record.diagnoser_uuid,
+      uuid: isRecordB ? "record-b" : record.uuid,
+      job_uuid: isRecordB ? "job-b" : record.job_uuid,
+      task_uuid: isRecordB ? "task-b" : record.task_uuid,
+      diagnoser_uuid: isRecordB
+        ? (state.submittedDiagnoser ?? "rule-b")
+        : (state.submittedDiagnoser ?? record.diagnoser_uuid),
       metrics: state.demoWrites?.length
         ? [
             {
@@ -1768,6 +1879,7 @@ export function guideFixture(
           ]
         : [],
     })
+  }
   if (path.endsWith("/agent-types")) return ok({ items: [] })
   // Fail closed: an unimplemented endpoint cannot accidentally reach a real host.
   state.unexpected.push(`${method} ${path}`)

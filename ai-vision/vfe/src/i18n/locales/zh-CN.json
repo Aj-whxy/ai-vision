@@ -7689,7 +7689,7 @@
       "assistantDrivers": "点击「{{driversAction}}」，查看增量花费最多的模型（gpt-4o-mini）。",
       "assistantGrowth": "接着点击「{{growthAction}}」，按增长率重新排序（gpt-4.1-mini）。",
       "assistantSavings": "此时在 gpt-4.1-mini 上点击「{{savingsAction}}」估算节省额（绝对变化最大的 gpt-4.1 当期调用为 0，因此不适用该追问）。",
-      "assistantCurrentPeriod": "当前已切换到上一时段。请先点击「{{currentAction}}」回到当前时段，再重新按增长率排序并估算 gpt-4.1-mini 的 20% 节省额。",
+      "assistantCurrentPeriod": "当前已切换到上一时段。请先点击「{{currentAction}}」回到当前时段，再重新按模型排序继续引导。",
       "assistantDone": "你已免模型密钥完成本地费用追问链路。下一步可单独打开旧网关轨迹，查看活跃计价场景按设计排除的未上报用量。",
       "skillShortfall": "retention-audit Skill 本身执行成功，但请看下方输出：容量检查未通过，存在 18 GiB 缺口（需要 168 GiB，已预留 150 GiB）。",
       "demoSelectSkillSpan": "选择 retention-audit 节点，查看其 18 GiB 容量缺口输出。",
