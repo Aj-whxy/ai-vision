@@ -123,7 +123,75 @@ test("paused demo retains the exact comparison pair and evidence across reload",
       demo: legacyDemo,
     })
     assert.deepEqual(readGuideProgress("demo")?.demo, legacyDemo)
+
+    const enrichedDemo = {
+      ...demo,
+      subagentTraceId: "d".repeat(32),
+      subagentSpanId: "e".repeat(16),
+      skillTraceId: "c".repeat(32),
+      skillSpanId: "b".repeat(16),
+      unknownUsageTraceId: "f".repeat(32),
+      unknownUsageSpanId: "1".repeat(16),
+      costScene: "demo-0123456789ab",
+      qualityUrl: "/badcase?view=overview&job=job-a&task=task-a",
+    }
+    for (const step of [
+      "qualityBoard",
+      "assistantTotals",
+      "assistantDrivers",
+      "assistantGrowth",
+      "assistantSavings",
+      "assistantDone",
+      "subagentBranch",
+      "subagentApproval",
+      "subagentPreviews",
+      "skillShortfall",
+      "unknownUsage",
+    ] as const) {
+      saveGuideProgress("demo", { step, status: "paused", demo: enrichedDemo })
+      assert.deepEqual(readGuideProgress("demo"), {
+        step,
+        status: "paused",
+        demo: enrichedDemo,
+      })
+    }
+    for (const invalid of [
+      { ...enrichedDemo, subagentTraceId: "bad-trace" },
+      { ...enrichedDemo, subagentSpanId: "bad-span" },
+      { ...enrichedDemo, skillTraceId: "bad-trace" },
+      { ...enrichedDemo, skillSpanId: "bad-span" },
+      { ...enrichedDemo, unknownUsageTraceId: "bad-trace" },
+      { ...enrichedDemo, unknownUsageSpanId: "bad-span" },
+      { ...enrichedDemo, costScene: "   " },
+      { ...enrichedDemo, qualityUrl: "https://example.invalid/badcase" },
+    ]) {
+      values.set(
+        "demo",
+        JSON.stringify({
+          step: "qualityBoard",
+          status: "paused",
+          demo: invalid,
+        })
+      )
+      assert.equal(readGuideProgress("demo"), null)
+    }
   } finally {
     Reflect.deleteProperty(globalThis, "localStorage")
   }
+})
+
+test("cross-page routes drop demo scene and assistant query flags", () => {
+  const url = new URL(
+    guideRoute(
+      "/dashboard",
+      "?spaceId=space&agent=langfuse&agent_uuid=uuid&range=24h&scene=demo-0123456789ab&demo_assistant=cost&demo_scene=assistant-1"
+    ),
+    "http://localhost"
+  )
+  assert.equal(url.searchParams.get("spaceId"), "space")
+  assert.equal(url.searchParams.get("agent_uuid"), "uuid")
+  assert.equal(url.searchParams.get("range"), "24h")
+  assert.equal(url.searchParams.has("scene"), false)
+  assert.equal(url.searchParams.has("demo_assistant"), false)
+  assert.equal(url.searchParams.has("demo_scene"), false)
 })

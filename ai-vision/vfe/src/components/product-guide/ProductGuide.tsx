@@ -25,6 +25,7 @@ import {
   type DemoScenario,
 } from "./DemoConsentDialog"
 import {
+  assistantSteps,
   connectionSteps,
   dashboardSteps,
   dismissActiveGuideProgress,
@@ -32,6 +33,7 @@ import {
   guideStorageKey,
   readGuideProgress,
   saveGuideProgress,
+  subagentSteps,
   type GuideProgress,
   type GuideStep,
 } from "./state"
@@ -66,6 +68,10 @@ export function ProductGuideProvider({ children }: { children: ReactNode }) {
   )
 }
 
+function nextDemoScene(scenario: string) {
+  return `${scenario}-${Date.now()}`
+}
+
 function visible(selector: string) {
   return (
     Array.from(document.querySelectorAll<HTMLElement>(selector)).find(
@@ -79,6 +85,38 @@ function visible(selector: string) {
       }
     ) ?? null
   )
+}
+
+function visiblePromptButton(label: string) {
+  return (
+    Array.from(
+      document.querySelectorAll<HTMLElement>(
+        '[data-testid="aggregate-prompts"] button'
+      )
+    ).find((element) => {
+      const rect = element.getBoundingClientRect()
+      return (
+        rect.width > 2 &&
+        rect.height > 2 &&
+        getComputedStyle(element).visibility !== "hidden" &&
+        element.textContent?.trim() === label
+      )
+    }) ?? null
+  )
+}
+
+function lastVisible(selector: string) {
+  const matches = Array.from(
+    document.querySelectorAll<HTMLElement>(selector)
+  ).filter((element) => {
+    const rect = element.getBoundingClientRect()
+    return (
+      rect.width > 2 &&
+      rect.height > 2 &&
+      getComputedStyle(element).visibility !== "hidden"
+    )
+  })
+  return matches.at(-1) ?? null
 }
 
 function GuideSession({
@@ -182,6 +220,106 @@ function GuideSession({
       demo: { ...demo, evidenceSpanId: spanId },
     })
   }
+  const recordDiagnosisQualityUrl = (
+    traceIds: readonly string[],
+    url: string
+  ) => {
+    if (
+      !active ||
+      !demo ||
+      !url.startsWith("/badcase?") ||
+      !traceIds.includes(demo.traceId)
+    )
+      return
+    update({
+      ...progress,
+      step,
+      status: "active",
+      demo: { ...demo, qualityUrl: url },
+    })
+  }
+  const openDemoAssistant = (demoState: NonNullable<GuideProgress["demo"]>) => {
+    if (!demoState.costScene) return
+    const range = "24h"
+    setTimeRange(range)
+    const params = new URLSearchParams(
+      guideRoute("/trace", location.search).split("?")[1]
+    )
+    params.set("range", range)
+    params.delete("from")
+    params.delete("to")
+    params.set("source_system", "signoz")
+    params.set("scene", demoState.costScene)
+    params.set("demo_assistant", "cost")
+    params.set("demo_scene", nextDemoScene("assistant"))
+    update({ step: "assistantTotals", status: "active", demo: demoState })
+    navigate(`/trace?${params}`)
+  }
+  const openDemoSubagent = (
+    demoState: NonNullable<GuideProgress["demo"]>,
+    nextStep: GuideStep = "subagentBranch"
+  ) => {
+    if (!demoState.subagentTraceId || !demoState.subagentSpanId) return
+    const range = "24h"
+    const { from, to } = getPresetTimeWindow(range)
+    setTimeRange(range)
+    const params = new URLSearchParams(
+      guideRoute("/trace", location.search).split("?")[1]
+    )
+    params.set("range", range)
+    params.delete("from")
+    params.delete("to")
+    params.set("source_system", "signoz")
+    params.set("demo_scene", nextDemoScene("subagent"))
+    params.set("traceId", demoState.subagentTraceId)
+    params.set("focus_span", demoState.subagentSpanId)
+    params.set("trace_from", from)
+    params.set("trace_to", to)
+    update({ step: nextStep, status: "active", demo: demoState })
+    navigate(`/trace?${params}`)
+  }
+  const openDemoSkill = (demoState: NonNullable<GuideProgress["demo"]>) => {
+    if (!demoState.skillTraceId || !demoState.skillSpanId) return
+    const range = "24h"
+    const { from, to } = getPresetTimeWindow(range)
+    setTimeRange(range)
+    const params = new URLSearchParams(
+      guideRoute("/trace", location.search).split("?")[1]
+    )
+    params.set("range", range)
+    params.delete("from")
+    params.delete("to")
+    params.set("source_system", "signoz")
+    params.set("demo_scene", nextDemoScene("skill"))
+    params.set("traceId", demoState.skillTraceId)
+    params.set("focus_span", demoState.skillSpanId)
+    params.set("trace_from", from)
+    params.set("trace_to", to)
+    update({ step: "skillShortfall", status: "active", demo: demoState })
+    navigate(`/trace?${params}`)
+  }
+  const openDemoUnknownUsage = (
+    demoState: NonNullable<GuideProgress["demo"]>
+  ) => {
+    if (!demoState.unknownUsageTraceId || !demoState.unknownUsageSpanId) return
+    const range = "7d"
+    const { from, to } = getPresetTimeWindow(range)
+    setTimeRange(range)
+    const params = new URLSearchParams(
+      guideRoute("/trace", location.search).split("?")[1]
+    )
+    params.set("range", range)
+    params.delete("from")
+    params.delete("to")
+    params.set("source_system", "signoz")
+    params.set("demo_scene", nextDemoScene("unknownUsage"))
+    params.set("traceId", demoState.unknownUsageTraceId)
+    params.set("focus_span", demoState.unknownUsageSpanId)
+    params.set("trace_from", from)
+    params.set("trace_to", to)
+    update({ step: "unknownUsage", status: "active", demo: demoState })
+    navigate(`/trace?${params}`)
+  }
   const restoreFocus = () => {
     requestAnimationFrame(
       () => previousFocus.current?.isConnected && previousFocus.current.focus()
@@ -217,7 +355,9 @@ function GuideSession({
   const start = async (restart = false) => {
     previousFocus.current = document.activeElement as HTMLElement
     if (!(await saveWelcomeChoice())) return
-    const resume = !restart && progress?.status === "paused"
+    const resume =
+      !restart &&
+      (progress?.status === "paused" || progress?.status === "active")
     let next: GuideStep = resume ? step : "connect"
     if (resume && demo?.comparisonTraceId && next.startsWith("compare")) {
       move(next)
@@ -228,6 +368,46 @@ function GuideSession({
       params.set("b", demo.traceId)
       params.set("showMcp", "1")
       navigate(`/trace/compare?${params}`)
+      return
+    }
+    if (resume && demo?.qualityUrl && next === "qualityBoard") {
+      move("qualityBoard")
+      navigate(demo.qualityUrl)
+      return
+    }
+    if (
+      resume &&
+      demo?.costScene &&
+      assistantSteps.includes(next as (typeof assistantSteps)[number])
+    ) {
+      openDemoAssistant(demo)
+      return
+    }
+    if (
+      resume &&
+      demo?.subagentTraceId &&
+      demo.subagentSpanId &&
+      subagentSteps.includes(next as (typeof subagentSteps)[number])
+    ) {
+      openDemoSubagent(demo, next)
+      return
+    }
+    if (
+      resume &&
+      demo?.skillTraceId &&
+      demo.skillSpanId &&
+      next === "skillShortfall"
+    ) {
+      openDemoSkill(demo)
+      return
+    }
+    if (
+      resume &&
+      demo?.unknownUsageTraceId &&
+      demo.unknownUsageSpanId &&
+      next === "unknownUsage"
+    ) {
+      openDemoUnknownUsage(demo)
       return
     }
     if (
@@ -244,6 +424,7 @@ function GuideSession({
         "run",
         "result",
         "evidence",
+        "skillShortfall",
       ].includes(next) &&
       !visible('[data-testid="native-trace-detail"]') &&
       !visible('[data-product-guide="diagnosis"]')
@@ -308,17 +489,33 @@ function GuideSession({
       refetchType: "none",
     })
     clearResultCache()
+    const demoState: NonNullable<GuideProgress["demo"]> = {
+      traceId: receipt.trace_id,
+      ruleUuid: receipt.diagnoser_uuid,
+      comparisonTraceId: receipt.comparison_trace_id,
+      subagentTraceId: receipt.scenarios.subagent.trace_id,
+      subagentSpanId: receipt.scenarios.subagent.span_id,
+      skillTraceId: receipt.scenarios.skill.trace_id,
+      skillSpanId: receipt.scenarios.skill.span_id,
+      unknownUsageTraceId: receipt.scenarios.unknown_usage.trace_id,
+      unknownUsageSpanId: receipt.scenarios.unknown_usage.span_id,
+      costScene: receipt.cost_comparison.scene,
+    }
     const next: GuideProgress = {
       step: "scope",
       status: "active",
-      demo: {
-        traceId: receipt.trace_id,
-        ruleUuid: receipt.diagnoser_uuid,
-        comparisonTraceId: receipt.comparison_trace_id,
-      },
+      demo: demoState,
+    }
+    const guidedDirectStep: Partial<Record<DemoScenario, GuideStep>> = {
+      assistant: "assistantTotals",
+      subagent: "subagentBranch",
+      skill: "skillShortfall",
+      unknownUsage: "unknownUsage",
     }
     const key = guideStorageKey(user.user_uuid, spaceId, agentUuid)
-    const range = "24h"
+    // Unknown usage sits at 54-70h ago; "3d" uses calendar-day boundaries that
+    // shrink to ~48h after midnight, so use "7d" to guarantee inclusion.
+    const range = scenario === "unknownUsage" ? "7d" : "24h"
     setTimeRange(range)
     const params = new URLSearchParams({
       spaceId,
@@ -332,30 +529,48 @@ function GuideSession({
     } else {
       if (storageKey !== key && active && progress)
         update({ ...progress, status: "paused" })
-      const demoProgress =
-        storageKey === key ? progress : readGuideProgress(key)
-      if (
-        demoProgress?.status === "active" ||
-        demoProgress?.status === "paused"
-      ) {
-        const paused: GuideProgress = {
-          ...(demoProgress.demo?.traceId === receipt.trace_id
-            ? demoProgress
-            : next),
-          status: "paused",
+      const directStep = guidedDirectStep[scenario]
+      if (directStep) {
+        const directProgress: GuideProgress = {
+          step: directStep,
+          status: "active",
+          demo: demoState,
         }
-        saveGuideProgress(key, paused)
-        if (storageKey === key) update(paused)
+        saveGuideProgress(key, directProgress)
+        if (storageKey === key) update(directProgress)
+      } else {
+        const demoProgress =
+          storageKey === key ? progress : readGuideProgress(key)
+        if (
+          demoProgress?.status === "active" ||
+          demoProgress?.status === "paused"
+        ) {
+          const paused: GuideProgress = {
+            ...(demoProgress.demo?.traceId === receipt.trace_id
+              ? demoProgress
+              : next),
+            status: "paused",
+          }
+          saveGuideProgress(key, paused)
+          if (storageKey === key) update(paused)
+        }
       }
       params.set("source_system", "signoz")
       params.set("demo_scene", `${scenario}-${Date.now()}`)
       if (scenario === "session") {
         params.set("view", "session")
         params.set("sessionId", receipt.scenarios.session.session_id)
+      } else if (scenario === "assistant") {
+        params.set("scene", receipt.cost_comparison.scene)
+        params.set("demo_assistant", "cost")
       } else {
+        const anchor =
+          scenario === "unknownUsage"
+            ? receipt.scenarios.unknown_usage
+            : receipt.scenarios[scenario]
         const { from, to } = getPresetTimeWindow(range)
-        params.set("traceId", receipt.scenarios[scenario].trace_id)
-        params.set("focus_span", receipt.scenarios[scenario].span_id)
+        params.set("traceId", anchor.trace_id)
+        params.set("focus_span", anchor.span_id)
         params.set("trace_from", from)
         params.set("trace_to", to)
       }
@@ -391,7 +606,12 @@ function GuideSession({
         "data-guide-trace",
         "data-guide-content-mode",
         "data-guide-diagnosis-source",
+        "data-guide-turns",
+        "data-guide-topic",
+        "data-guide-rank-mode",
+        "data-guide-model",
         "data-state",
+        "aria-pressed",
       ],
     })
     window.addEventListener("resize", notify)
@@ -422,6 +642,12 @@ function GuideSession({
     active && demo ? visible('[data-product-guide="mcp-config"]') : null
   const mcpImport =
     active && demo ? visible('[data-product-guide="mcp-import"]') : null
+  const assistantCost =
+    active && demo ? visible('[data-product-guide="assistant-cost"]') : null
+  const assistantReady = assistantCost?.dataset.guideState === "ready"
+  const assistantTurns = Number(assistantCost?.dataset.guideTurns ?? "0")
+  const assistantTopic = assistantCost?.dataset.guideTopic ?? ""
+  const assistantRankMode = assistantCost?.dataset.guideRankMode ?? ""
   const comparison =
     active && demo ? visible('[data-product-guide="trace-comparison"]') : null
   const comparisonReady =
@@ -498,6 +724,34 @@ function GuideSession({
     if (step === "compareEvidence" && comparisonReady && !comparisonEvidence)
       next = "compareCalls"
     if (
+      step === "assistantTotals" &&
+      assistantReady &&
+      assistantTurns >= 1 &&
+      assistantRankMode === "increase"
+    )
+      next = "assistantGrowth"
+    if (
+      step === "assistantDrivers" &&
+      assistantReady &&
+      assistantTurns >= 1 &&
+      assistantRankMode === "increase"
+    )
+      next = "assistantGrowth"
+    if (
+      step === "assistantGrowth" &&
+      assistantReady &&
+      assistantTurns >= 1 &&
+      assistantRankMode === "growth"
+    )
+      next = "assistantSavings"
+    if (
+      step === "assistantSavings" &&
+      assistantReady &&
+      assistantTurns >= 1 &&
+      assistantTopic === "savings"
+    )
+      next = "assistantDone"
+    if (
       step === "inspect" &&
       detail?.dataset.guideState === "ready" &&
       !detail.dataset.guideSelected
@@ -550,6 +804,10 @@ function GuideSession({
     mcpSpan,
     mcpConfig,
     mcpImport,
+    assistantReady,
+    assistantTurns,
+    assistantTopic,
+    assistantRankMode,
     comparisonEvidence,
     comparisonReady,
     ruleSelected,
@@ -582,6 +840,19 @@ function GuideSession({
     compare: '[data-product-guide="compare-overview"]',
     compareCalls: '[data-product-guide="compare-mcp-toggle"]',
     compareEvidence: '[data-product-guide="compare-call-evidence"]',
+    qualityBoard: '[data-quality-guide="scores"]',
+    assistantTotals: '[data-product-guide="assistant-cost-totals"]',
+    assistantDrivers: '[data-testid="aggregate-prompts"]',
+    assistantGrowth: '[data-testid="aggregate-prompts"]',
+    assistantSavings: '[data-testid="aggregate-prompts"]',
+    assistantDone: '[data-testid="aggregate-answer"]',
+    subagentBranch: '[data-product-guide="span-details"]',
+    subagentApproval: '[data-testid="trace-tree-results"]',
+    subagentPreviews:
+      '[data-trace-document-previews], [data-testid="trace-tree-results"]',
+    skillShortfall:
+      '[data-skill-call-details] [data-content-result-outcome], [data-skill-call-details], [data-product-guide="span-details"]',
+    unknownUsage: '[data-product-guide="span-details"]',
     call: '[data-testid="trace-tree-results"]',
     inspect: '[data-product-guide="span-details"]',
     check: '[data-product-guide="open-check"]',
@@ -753,6 +1024,131 @@ function GuideSession({
       )
     } else if (step === "compareEvidence" && comparisonEvidence) {
       target = comparisonEvidence
+      action = demo?.qualityUrl ? "viewQualityBoard" : "finish"
+    }
+  }
+  if (step === "qualityBoard") {
+    if (location.pathname === "/badcase") {
+      target =
+        visible('[data-quality-guide="scores"]') ??
+        visible('[data-quality-guide="detail"]') ??
+        visible('[data-quality-guide="badcase-list"]') ??
+        visible('[data-quality-guide="filters"]')
+      if (target) {
+        message = "qualityBoard"
+        action = demo?.subagentTraceId
+          ? "openReleaseReview"
+          : demo?.costScene
+            ? "openTraceAssistant"
+            : "finish"
+      } else {
+        message = "loading"
+        action = null
+      }
+    }
+  }
+  if (
+    location.pathname === "/trace" &&
+    assistantSteps.includes(step as (typeof assistantSteps)[number])
+  ) {
+    action = null
+    if (!assistantReady) {
+      const assistantPanel = visible('[data-testid="trace-assistant"]')
+      const costTab = visible('[data-testid="ask-cost"]')
+      if (costTab && costTab.getAttribute("aria-pressed") !== "true") {
+        message = "assistantCostTab"
+        target = costTab
+      } else if (assistantPanel) {
+        message = assistantPanel.querySelector('[role="alert"]')
+          ? "queryError"
+          : "loading"
+        target = assistantPanel
+      } else {
+        message = "assistantOpen"
+        target = visible('[data-testid="trace-assistant-open"]')
+      }
+    } else if (step === "assistantTotals") {
+      target =
+        visible('[data-product-guide="assistant-cost-totals"]') ?? assistantCost
+      message = "assistantTotals"
+      action = "next"
+    } else if (step === "assistantDrivers") {
+      target =
+        visiblePromptButton(t("traceAssistant.costQA.askDrivers")) ??
+        visible('[data-testid="aggregate-prompts"]') ??
+        assistantCost
+      message = "assistantDrivers"
+    } else if (step === "assistantGrowth") {
+      target =
+        visiblePromptButton(t("traceAssistant.costQA.askByGrowth")) ??
+        visible('[data-testid="aggregate-prompts"]') ??
+        assistantCost
+      message = "assistantGrowth"
+    } else if (step === "assistantSavings") {
+      target =
+        visiblePromptButton(t("traceAssistant.costQA.askSavings")) ??
+        visible('[data-testid="aggregate-prompts"]') ??
+        assistantCost
+      message = "assistantSavings"
+    } else if (step === "assistantDone") {
+      target = lastVisible('[data-testid="aggregate-answer"]') ?? assistantCost
+      message = "assistantDone"
+      action = demo?.unknownUsageTraceId ? "openUnknownUsage" : "finish"
+    }
+  }
+  if (step === "skillShortfall") {
+    if (detail && detail.dataset.guideState !== "ready") {
+      message =
+        detail.dataset.guideState === "error" ? "detailError" : "loading"
+      target = detail
+      action = null
+    } else if (detail) {
+      target =
+        visible("[data-skill-call-details] [data-content-result-outcome]") ??
+        visible("[data-skill-call-details]") ??
+        visible('[data-product-guide="span-details"]')
+      message = "skillShortfall"
+      action = "finish"
+    }
+  }
+  if (subagentSteps.includes(step as (typeof subagentSteps)[number])) {
+    if (detail && detail.dataset.guideState !== "ready") {
+      message =
+        detail.dataset.guideState === "error" ? "detailError" : "loading"
+      target = detail
+      action = null
+    } else if (detail) {
+      if (step === "subagentBranch") {
+        target =
+          visible('[data-product-guide="span-details"]') ??
+          visible('[data-testid="trace-tree-results"]')
+        message = "subagentBranch"
+        action = "next"
+      } else if (step === "subagentApproval") {
+        target =
+          visible('[data-testid="trace-tree-results"]') ??
+          visible('[data-product-guide="span-details"]')
+        message = "subagentApproval"
+        action = "next"
+      } else {
+        target =
+          visible("[data-trace-document-previews]") ??
+          visible('[data-testid="trace-tree-results"]') ??
+          visible('[data-product-guide="span-details"]')
+        message = "subagentPreviews"
+        action = demo?.costScene ? "openTraceAssistant" : "finish"
+      }
+    }
+  }
+  if (step === "unknownUsage") {
+    if (detail && detail.dataset.guideState !== "ready") {
+      message =
+        detail.dataset.guideState === "error" ? "detailError" : "loading"
+      target = detail
+      action = null
+    } else if (detail) {
+      target = visible('[data-product-guide="span-details"]') ?? detail
+      message = "unknownUsage"
       action = "finish"
     }
   }
@@ -850,6 +1246,18 @@ function GuideSession({
       })
     }
     if (action === "next" && nextDashboardStep) move(nextDashboardStep)
+    if (action === "next" && step === "assistantTotals")
+      move("assistantDrivers")
+    if (action === "next" && step === "subagentBranch") move("subagentApproval")
+    if (action === "next" && step === "subagentApproval")
+      move("subagentPreviews")
+    if (action === "viewQualityBoard" && demo?.qualityUrl) {
+      move("qualityBoard")
+      navigate(demo.qualityUrl)
+    }
+    if (action === "openReleaseReview" && demo) openDemoSubagent(demo)
+    if (action === "openTraceAssistant" && demo) openDemoAssistant(demo)
+    if (action === "openUnknownUsage" && demo) openDemoUnknownUsage(demo)
     if (action === "viewTraces") {
       move("traces")
       navigate(guideRoute("/trace", location.search))
@@ -877,13 +1285,29 @@ function GuideSession({
     if (action === "compareCalls") move("compareCalls")
     if (action === "finish") update({ ...progress, step, status: "completed" })
   }
-  const parent =
-    target?.closest<HTMLElement>('[role="dialog"]') ?? document.body
+  const targetDialog = target?.closest<HTMLElement>('[role="dialog"]')
+  const parent = targetDialog?.isConnected ? targetDialog : document.body
   const mobileSidebar = active
     ? visible('[data-sidebar="sidebar"][data-mobile="true"]')
     : null
   const sidebarCoversTarget =
     mobileSidebar && (!target || !mobileSidebar.contains(target))
+  const openDialogs = active
+    ? Array.from(
+        document.querySelectorAll<HTMLElement>(
+          '[role="dialog"], [role="alertdialog"]'
+        )
+      ).filter((el) => {
+        const rect = el.getBoundingClientRect()
+        return rect.width > 0 && rect.height > 0
+      })
+    : []
+  const topDialog = openDialogs[openDialogs.length - 1] ?? null
+  const modalCoversTarget =
+    !!target &&
+    !!topDialog &&
+    topDialog !== parent &&
+    !topDialog.contains(target)
 
   return (
     <ProductGuideContext.Provider
@@ -897,6 +1321,7 @@ function GuideSession({
         browse: () => void browse(),
         openDemo,
         openRuleEvidence,
+        recordDiagnosisQualityUrl,
         resumable: progress?.status === "paused",
       }}
     >
@@ -974,7 +1399,7 @@ function GuideSession({
           onReady={enterDemo}
         />
       )}
-      {active && !demoOpen && !sidebarCoversTarget && (
+      {active && !demoOpen && !sidebarCoversTarget && !modalCoversTarget && (
         <Spotlight
           key={`${step}:${parent.dataset.slot ?? "page"}`}
           target={target}
@@ -987,12 +1412,49 @@ function GuideSession({
             verifyAction: t("frameworkOnboarding.verify"),
             sourceAction: t("diagnose.quick.sourceStep"),
             enhancedAction: t("traceView.enhanced"),
+            driversAction: t("traceAssistant.costQA.askDrivers"),
+            growthAction: t("traceAssistant.costQA.askByGrowth"),
+            savingsAction: t("traceAssistant.costQA.askSavings"),
           })}
           title={t("productGuide.title")}
           phase={
             demo
               ? t(
-                  `productGuide.phases.${step.startsWith("compare") ? "compare" : ["enhanced", "enhancedCall", "mcpConfig", "mcpImport", "mcpConfigReady"].includes(step) ? "mcp" : ["check", "chooseDiagnoser", "run", "result", "evidence"].includes(step) ? "diagnosis" : "dashboard"}`
+                  `productGuide.phases.${
+                    step === "qualityBoard"
+                      ? "quality"
+                      : assistantSteps.includes(
+                            step as (typeof assistantSteps)[number]
+                          )
+                        ? "assistant"
+                        : subagentSteps.includes(
+                              step as (typeof subagentSteps)[number]
+                            )
+                          ? "subagent"
+                          : step === "skillShortfall"
+                            ? "skill"
+                            : step === "unknownUsage"
+                              ? "unknownUsage"
+                              : step.startsWith("compare")
+                                ? "compare"
+                                : [
+                                      "enhanced",
+                                      "enhancedCall",
+                                      "mcpConfig",
+                                      "mcpImport",
+                                      "mcpConfigReady",
+                                    ].includes(step)
+                                  ? "mcp"
+                                  : [
+                                        "check",
+                                        "chooseDiagnoser",
+                                        "run",
+                                        "result",
+                                        "evidence",
+                                      ].includes(step)
+                                    ? "diagnosis"
+                                    : "dashboard"
+                  }`
                 )
               : undefined
           }
@@ -1009,11 +1471,39 @@ function GuideSession({
               (step === "mcpConfig" && !mcpImport)) &&
             visible(selectors.check)
               ? t("productGuide.actions.continueToDiagnosis")
-              : undefined
+              : (step === "compareEvidence" && action === "viewQualityBoard") ||
+                  (step === "qualityBoard" &&
+                    action !== null &&
+                    action !== "finish") ||
+                  (step === "assistantDone" && action === "openUnknownUsage") ||
+                  (step === "subagentPreviews" &&
+                    action === "openTraceAssistant")
+                ? t("productGuide.actions.finish")
+                : step === "skillShortfall" && demo?.subagentTraceId
+                  ? t("productGuide.actions.openReleaseReview")
+                  : step === "unknownUsage" && demo?.costScene
+                    ? t("productGuide.actions.openTraceAssistant")
+                    : undefined
           }
           onSecondaryAction={() => {
-            visible('[data-product-guide="mcp-config-close"]')?.click()
-            move("check")
+            if (
+              (action === "importConfig" ||
+                (step === "mcpConfig" && !mcpImport)) &&
+              visible(selectors.check)
+            ) {
+              visible('[data-product-guide="mcp-config-close"]')?.click()
+              move("check")
+              return
+            }
+            if (step === "skillShortfall" && demo?.subagentTraceId) {
+              openDemoSubagent(demo)
+              return
+            }
+            if (step === "unknownUsage" && demo?.costScene) {
+              openDemoAssistant(demo)
+              return
+            }
+            update({ ...progress, step, status: "completed" })
           }}
         />
       )}
@@ -1100,7 +1590,8 @@ function Spotlight({
     // Native top-layer rendering escapes transformed/clipped Radix dialogs while
     // the portal remains inside the dialog DOM and its keyboard focus scope.
     // Changing drawers can replace the portal DOM without changing the step.
-    if (typeof element?.showPopover === "function") element.showPopover()
+    if (element?.isConnected && typeof element.showPopover === "function")
+      element.showPopover()
     return () => {
       if (element?.isConnected && typeof element.hidePopover === "function")
         element.hidePopover()

@@ -327,6 +327,7 @@ function nativeListNotice(
 type NativeTracePageProps = TracePageContext & {
   sourceSystem: NativeTraceSourceSystem
   demoCost?: boolean
+  initialAssistantView?: "page" | "window" | "cost"
   onAssistantRange?: (from: string, to: string) => void
   listRefresh?: TraceListRefresh
   onTraceTimeRangeChange?: (timeRange: TraceQueryTimeRange) => void
@@ -351,6 +352,7 @@ export default function NativeTracePage({
   onAssistantRange,
   sourceSystem,
   demoCost,
+  initialAssistantView,
 }: NativeTracePageProps) {
   const { t } = useTranslation()
   const markerLabels = useTraceContentMarkerLabels(t)
@@ -367,7 +369,9 @@ export default function NativeTracePage({
 
   const [view, setView] = useState<TraceViewMode>(initialView)
   const [page, setPage] = useState(1)
-  const [assistantOpen, setAssistantOpen] = useState(false)
+  const [assistantOpen, setAssistantOpen] = useState(
+    Boolean(initialAssistantView && initialView === "trace")
+  )
   const pageTimeKey = `${timeRangeProp.fromTimestamp}/${timeRangeProp.toTimestamp}`
   const [previousPageTimeKey, setPreviousPageTimeKey] = useState(pageTimeKey)
   if (previousPageTimeKey !== pageTimeKey) {
@@ -1765,6 +1769,7 @@ export default function NativeTracePage({
               }
             }
             demoCost={demoCost}
+            initialView={initialAssistantView}
             items={listEnabled && !isLoading && !tracesError ? rawTraces : []}
             period={
               listEnabled &&
