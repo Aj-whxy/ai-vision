@@ -224,19 +224,15 @@ function GuideSession({
     traceIds: readonly string[],
     url: string
   ) => {
-    if (
-      !active ||
-      !demo ||
-      !url.startsWith("/badcase?") ||
-      !traceIds.includes(demo.traceId)
-    )
-      return
-    update({
-      ...progress,
-      step,
-      status: "active",
-      demo: { ...demo, qualityUrl: url },
-    })
+    if (!storageKey || !url.startsWith("/badcase?")) return
+    const latest = readGuideProgress(storageKey) ?? progress
+    if (!latest?.demo || !traceIds.includes(latest.demo.traceId)) return
+    const next: GuideProgress = {
+      ...latest,
+      demo: { ...latest.demo, qualityUrl: url },
+    }
+    setStored({ key: storageKey, scope: identityScope, progress: next })
+    saveGuideProgress(storageKey, next)
   }
   const openDemoAssistant = (demoState: NonNullable<GuideProgress["demo"]>) => {
     if (!demoState.costScene) return
@@ -250,6 +246,7 @@ function GuideSession({
     params.delete("to")
     params.set("source_system", "signoz")
     params.set("scene", demoState.costScene)
+    params.set("demo_cost_scene", demoState.costScene)
     params.set("demo_assistant", "cost")
     params.set("demo_scene", nextDemoScene("assistant"))
     update({ step: "assistantTotals", status: "active", demo: demoState })
@@ -562,6 +559,7 @@ function GuideSession({
         params.set("sessionId", receipt.scenarios.session.session_id)
       } else if (scenario === "assistant") {
         params.set("scene", receipt.cost_comparison.scene)
+        params.set("demo_cost_scene", receipt.cost_comparison.scene)
         params.set("demo_assistant", "cost")
       } else {
         const anchor =
@@ -610,8 +608,12 @@ function GuideSession({
         "data-guide-topic",
         "data-guide-rank-mode",
         "data-guide-model",
+        "data-guide-period",
+        "data-guide-job",
+        "data-guide-task",
         "data-state",
         "aria-pressed",
+        "aria-expanded",
       ],
     })
     window.addEventListener("resize", notify)
@@ -648,6 +650,8 @@ function GuideSession({
   const assistantTurns = Number(assistantCost?.dataset.guideTurns ?? "0")
   const assistantTopic = assistantCost?.dataset.guideTopic ?? ""
   const assistantRankMode = assistantCost?.dataset.guideRankMode ?? ""
+  const assistantModel = assistantCost?.dataset.guideModel ?? ""
+  const assistantPeriod = assistantCost?.dataset.guidePeriod ?? ""
   const comparison =
     active && demo ? visible('[data-product-guide="trace-comparison"]') : null
   const comparisonReady =
@@ -738,6 +742,12 @@ function GuideSession({
     )
       next = "assistantGrowth"
     if (
+      (step === "assistantGrowth" || step === "assistantSavings") &&
+      assistantReady &&
+      assistantTurns === 0
+    )
+      next = "assistantDrivers"
+    if (
       step === "assistantGrowth" &&
       assistantReady &&
       assistantTurns >= 1 &&
@@ -748,9 +758,20 @@ function GuideSession({
       step === "assistantSavings" &&
       assistantReady &&
       assistantTurns >= 1 &&
+      assistantModel !== "gpt-4.1-mini" &&
+      assistantRankMode !== "growth"
+    )
+      next = assistantRankMode ? "assistantGrowth" : "assistantDrivers"
+    if (
+      step === "assistantSavings" &&
+      assistantReady &&
+      assistantTurns >= 1 &&
       assistantTopic === "savings"
     )
-      next = "assistantDone"
+      next =
+        assistantModel === "gpt-4.1-mini" && assistantPeriod === "current"
+          ? "assistantDone"
+          : "assistantDrivers"
     if (
       step === "inspect" &&
       detail?.dataset.guideState === "ready" &&
@@ -808,6 +829,8 @@ function GuideSession({
     assistantTurns,
     assistantTopic,
     assistantRankMode,
+    assistantModel,
+    assistantPeriod,
     comparisonEvidence,
     comparisonReady,
     ruleSelected,
@@ -1029,20 +1052,40 @@ function GuideSession({
   }
   if (step === "qualityBoard") {
     if (location.pathname === "/badcase") {
-      target =
-        visible('[data-quality-guide="scores"]') ??
-        visible('[data-quality-guide="detail"]') ??
-        visible('[data-quality-guide="badcase-list"]') ??
-        visible('[data-quality-guide="filters"]')
-      if (target) {
+      const qualityOverview = visible('[data-product-guide="quality-overview"]')
+      const qualityState = qualityOverview?.dataset.guideState
+      const qualityQuery = demo?.qualityUrl
+        ? new URLSearchParams(demo.qualityUrl.split("?")[1] ?? "")
+        : null
+      const expectedJob = qualityQuery?.get("job") ?? ""
+      const expectedTask = qualityQuery?.get("task") ?? ""
+      const batchReady =
+        qualityState === "ready" &&
+        (!expectedJob || qualityOverview?.dataset.guideJob === expectedJob) &&
+        (!expectedTask || qualityOverview?.dataset.guideTask === expectedTask)
+      if (batchReady) {
+        target =
+          visible('[data-quality-guide="scores"]') ??
+          visible('[data-quality-guide="detail"]') ??
+          qualityOverview
         message = "qualityBoard"
         action = demo?.subagentTraceId
           ? "openReleaseReview"
           : demo?.costScene
             ? "openTraceAssistant"
             : "finish"
+      } else if (qualityState === "error") {
+        target =
+          visible('[data-product-guide="quality-retry"]') ?? qualityOverview
+        message = "qualityError"
+        action = null
+      } else if (qualityState === "ready" || qualityState === "empty") {
+        target = qualityOverview ?? visible('[data-quality-guide="filters"]')
+        message = "returnToFlow"
+        action = demo?.qualityUrl ? "return" : null
       } else {
-        message = "loading"
+        target = qualityOverview ?? visible('[data-quality-guide="filters"]')
+        message = "qualityLoading"
         action = null
       }
     }
@@ -1085,11 +1128,19 @@ function GuideSession({
         assistantCost
       message = "assistantGrowth"
     } else if (step === "assistantSavings") {
-      target =
-        visiblePromptButton(t("traceAssistant.costQA.askSavings")) ??
-        visible('[data-testid="aggregate-prompts"]') ??
-        assistantCost
-      message = "assistantSavings"
+      if (assistantPeriod === "previous") {
+        target =
+          visiblePromptButton(t("traceAssistant.costQA.askTotal")) ??
+          visible('[data-testid="aggregate-prompts"]') ??
+          assistantCost
+        message = "assistantCurrentPeriod"
+      } else {
+        target =
+          visiblePromptButton(t("traceAssistant.costQA.askSavings")) ??
+          visible('[data-testid="aggregate-prompts"]') ??
+          assistantCost
+        message = "assistantSavings"
+      }
     } else if (step === "assistantDone") {
       target = lastVisible('[data-testid="aggregate-answer"]') ?? assistantCost
       message = "assistantDone"
@@ -1103,12 +1154,29 @@ function GuideSession({
       target = detail
       action = null
     } else if (detail) {
-      target =
-        visible("[data-skill-call-details] [data-content-result-outcome]") ??
-        visible("[data-skill-call-details]") ??
-        visible('[data-product-guide="span-details"]')
-      message = "skillShortfall"
-      action = "finish"
+      const matchesTrace =
+        !demo?.skillTraceId || detail.dataset.guideTrace === demo.skillTraceId
+      const matchesSpan =
+        !demo?.skillSpanId || detail.dataset.guideSelected === demo.skillSpanId
+      if (!matchesTrace) {
+        message = "demoOtherTrace"
+        target = detail
+        action = demo?.skillTraceId && demo?.skillSpanId ? "return" : null
+      } else if (!matchesSpan) {
+        message = "demoSelectSkillSpan"
+        target =
+          visible('[data-testid="trace-tree-results"]') ??
+          visible('[data-testid="trace-call-list-toggle"]') ??
+          detail
+        action = demo?.skillTraceId && demo?.skillSpanId ? "return" : null
+      } else {
+        target =
+          visible("[data-skill-call-details] [data-content-result-outcome]") ??
+          visible("[data-skill-call-details]") ??
+          visible('[data-product-guide="span-details"]')
+        message = "skillShortfall"
+        action = "finish"
+      }
     }
   }
   if (subagentSteps.includes(step as (typeof subagentSteps)[number])) {
@@ -1118,25 +1186,48 @@ function GuideSession({
       target = detail
       action = null
     } else if (detail) {
-      if (step === "subagentBranch") {
-        target =
-          visible('[data-product-guide="span-details"]') ??
-          visible('[data-testid="trace-tree-results"]')
-        message = "subagentBranch"
-        action = "next"
-      } else if (step === "subagentApproval") {
-        target =
-          visible('[data-testid="trace-tree-results"]') ??
-          visible('[data-product-guide="span-details"]')
-        message = "subagentApproval"
-        action = "next"
+      const matchesTrace =
+        !demo?.subagentTraceId ||
+        detail.dataset.guideTrace === demo.subagentTraceId
+      if (!matchesTrace) {
+        message = "demoOtherTrace"
+        target = detail
+        action = demo?.subagentTraceId && demo?.subagentSpanId ? "return" : null
       } else {
-        target =
-          visible("[data-trace-document-previews]") ??
-          visible('[data-testid="trace-tree-results"]') ??
-          visible('[data-product-guide="span-details"]')
-        message = "subagentPreviews"
-        action = demo?.costScene ? "openTraceAssistant" : "finish"
+        const treeResults = visible('[data-testid="trace-tree-results"]')
+        const callListToggle = visible('[data-testid="trace-call-list-toggle"]')
+        const callListCollapsed =
+          !!callListToggle &&
+          callListToggle.getAttribute("aria-expanded") !== "true" &&
+          !treeResults
+        if (step === "subagentBranch") {
+          target =
+            visible('[data-product-guide="span-details"]') ??
+            treeResults ??
+            callListToggle
+          message = "subagentBranch"
+          action = "next"
+        } else if (step === "subagentApproval") {
+          target =
+            treeResults ??
+            (callListCollapsed ? callListToggle : null) ??
+            visible('[data-product-guide="span-details"]')
+          message = "subagentApproval"
+          action = "next"
+        } else {
+          const documentPreviews = visible("[data-trace-document-previews]")
+          if (!documentPreviews && callListCollapsed) {
+            target = callListToggle
+            message = "subagentExpandCallList"
+          } else {
+            target =
+              documentPreviews ??
+              treeResults ??
+              visible('[data-product-guide="span-details"]')
+            message = "subagentPreviews"
+          }
+          action = demo?.costScene ? "openTraceAssistant" : "finish"
+        }
       }
     }
   }
@@ -1147,9 +1238,34 @@ function GuideSession({
       target = detail
       action = null
     } else if (detail) {
-      target = visible('[data-product-guide="span-details"]') ?? detail
-      message = "unknownUsage"
-      action = "finish"
+      const matchesTrace =
+        !demo?.unknownUsageTraceId ||
+        detail.dataset.guideTrace === demo.unknownUsageTraceId
+      const matchesSpan =
+        !demo?.unknownUsageSpanId ||
+        detail.dataset.guideSelected === demo.unknownUsageSpanId
+      if (!matchesTrace) {
+        message = "demoOtherTrace"
+        target = detail
+        action =
+          demo?.unknownUsageTraceId && demo?.unknownUsageSpanId
+            ? "return"
+            : null
+      } else if (!matchesSpan) {
+        message = "demoSelectUnknownSpan"
+        target =
+          visible('[data-testid="trace-tree-results"]') ??
+          visible('[data-testid="trace-call-list-toggle"]') ??
+          detail
+        action =
+          demo?.unknownUsageTraceId && demo?.unknownUsageSpanId
+            ? "return"
+            : null
+      } else {
+        target = visible('[data-product-guide="span-details"]') ?? detail
+        message = "unknownUsage"
+        action = "finish"
+      }
     }
   }
   if (step === "check" && detail && !target) {
@@ -1415,6 +1531,7 @@ function GuideSession({
             driversAction: t("traceAssistant.costQA.askDrivers"),
             growthAction: t("traceAssistant.costQA.askByGrowth"),
             savingsAction: t("traceAssistant.costQA.askSavings"),
+            currentAction: t("traceAssistant.costQA.askTotal"),
           })}
           title={t("productGuide.title")}
           phase={
@@ -1473,15 +1590,24 @@ function GuideSession({
               ? t("productGuide.actions.continueToDiagnosis")
               : (step === "compareEvidence" && action === "viewQualityBoard") ||
                   (step === "qualityBoard" &&
+                    message === "qualityBoard" &&
                     action !== null &&
                     action !== "finish") ||
-                  (step === "assistantDone" && action === "openUnknownUsage") ||
+                  (step === "assistantDone" &&
+                    message === "assistantDone" &&
+                    action === "openUnknownUsage") ||
                   (step === "subagentPreviews" &&
+                    (message === "subagentPreviews" ||
+                      message === "subagentExpandCallList") &&
                     action === "openTraceAssistant")
                 ? t("productGuide.actions.finish")
-                : step === "skillShortfall" && demo?.subagentTraceId
+                : step === "skillShortfall" &&
+                    message === "skillShortfall" &&
+                    demo?.subagentTraceId
                   ? t("productGuide.actions.openReleaseReview")
-                  : step === "unknownUsage" && demo?.costScene
+                  : step === "unknownUsage" &&
+                      message === "unknownUsage" &&
+                      demo?.costScene
                     ? t("productGuide.actions.openTraceAssistant")
                     : undefined
           }

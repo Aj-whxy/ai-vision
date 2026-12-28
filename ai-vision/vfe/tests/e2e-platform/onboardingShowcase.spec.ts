@@ -475,7 +475,7 @@ test("the presenter can open each sample scene without a model connection", asyn
     .getByRole("button", { name: label("common.close"), exact: true })
     .click()
   await page
-    .getByRole("link", { name: new RegExp(label("nav.labsMemory")) })
+    .getByRole("link", { name: new RegExp(label("nav.labsMemoryShort")) })
     .click()
   await page.getByRole("button", { name: /powercontext/i }).click()
   await page

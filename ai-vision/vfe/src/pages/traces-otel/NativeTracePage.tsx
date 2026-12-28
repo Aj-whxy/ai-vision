@@ -449,11 +449,22 @@ export default function NativeTracePage({
   )
 
   // Multi-dimension filters (env/scene/username/tags)
+  const effectiveParsedFilters = useCallback(
+    (params: URLSearchParams): TraceListFilters => {
+      const restored = restoreTraceListThresholdInputs(
+        params,
+        parseTraceListFilters(params)
+      )
+      const demoCostScene = params.get("demo_cost_scene")
+      if (!demoCost && demoCostScene && restored.scene === demoCostScene) {
+        return { ...restored, scene: undefined }
+      }
+      return restored
+    },
+    [demoCost]
+  )
   const [listFilters, setListFilters] = useState<TraceListFilters>(() => {
-    const restored = restoreTraceListThresholdInputs(
-      searchParams,
-      parseTraceListFilters(searchParams)
-    )
+    const restored = effectiveParsedFilters(searchParams)
     return initialView === "session"
       ? sessionListFilters(restored)
       : traceListFilters(restored)
@@ -605,10 +616,7 @@ export default function NativeTracePage({
         setSessionIdKeyword(sessionKeyword)
         setSessionIdDraft(sessionKeyword)
         const restoredView = traceViewFromUrl(searchParams)
-        const restoredFilters = restoreTraceListThresholdInputs(
-          searchParams,
-          parseTraceListFilters(searchParams)
-        )
+        const restoredFilters = effectiveParsedFilters(searchParams)
         setListFilters(
           restoredView === "session"
             ? sessionListFilters(restoredFilters)
@@ -641,6 +649,16 @@ export default function NativeTracePage({
       toTimestamp,
       filters: listFilters,
     })
+    if (!demoCost) {
+      next.delete("demo_cost_scene")
+      next.delete("demo_assistant")
+      next.delete("demo_scene")
+    } else if (
+      next.has("demo_cost_scene") &&
+      listFilters.scene !== next.get("demo_cost_scene")
+    ) {
+      next.delete("demo_cost_scene")
+    }
     if (next.toString() === currentUrl) return
     lastSyncedUrlRef.current = traceViewUrlKeys(next)
     setSearchParams(next, { replace: true })
@@ -648,6 +666,8 @@ export default function NativeTracePage({
     pathname,
     search,
     searchParams,
+    demoCost,
+    effectiveParsedFilters,
     view,
     selectedSessionId,
     sessionTimeRange,

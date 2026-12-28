@@ -64,6 +64,13 @@ export type FixtureState = {
   markWrites?: number
   savedFramework?: string | null
   secondApp?: string
+  secondAgentName?: string
+  traceListQueries?: Array<{
+    agentUuid: string | null
+    filters: unknown
+  }>
+  diagnoseStatsStatus?: number
+  diagnoseStatsSignalOnly?: boolean
   detailError?: boolean
   partialTrace?: boolean
   metricsError?: boolean
@@ -778,17 +785,17 @@ export function guideFixture(
                 },
                 status: 1,
               },
-              ...(state.secondApp
+              ...(state.secondApp || state.secondAgentName
                 ? [
                     {
                       uuid: "22222222-2222-4222-8222-222222222222",
                       agent_product: "langfuse",
                       agent_name: "Langfuse",
-                      name: state.secondApp,
+                      name: state.secondAgentName ?? state.secondApp,
                       runtime_type: "agent-framework",
                       category: "framework",
                       metadata: { framework: "langchain" },
-                      status: 2,
+                      status: state.secondAgentName ? 1 : 2,
                     },
                   ]
                 : []),
@@ -1407,11 +1414,52 @@ export function guideFixture(
     })
   }
   if (path.endsWith("/traces/list")) {
+    ;(state.traceListQueries ??= []).push({
+      agentUuid:
+        typeof body?.agent_uuid === "string"
+          ? body.agent_uuid
+          : query.get("agent_uuid"),
+      filters: body?.filters ?? [],
+    })
     if (state.error)
       return {
         status: 504,
         body: { code: 4012, message: "Fixture query timed out" },
       }
+    const targetAgent =
+      typeof body?.agent_uuid === "string"
+        ? body.agent_uuid
+        : query.get("agent_uuid")
+    if (
+      state.secondAgentName &&
+      targetAgent === "22222222-2222-4222-8222-222222222222"
+    ) {
+      const hasDemoSceneFilter =
+        Array.isArray(body?.filters) &&
+        body.filters.some(
+          (filter) =>
+            filter?.field === "resource.attributes.ant.agent.scene" &&
+            filter?.value === guideCostScene
+        )
+      const controlRows = hasDemoSceneFilter
+        ? []
+        : [
+            {
+              ...traceRow,
+              trace_id: "91111111111111111111111111111111",
+              name: "Control trace 601",
+            },
+          ]
+      return ok({
+        data: controlRows,
+        meta: {
+          page: 1,
+          limit: 20,
+          totalItems: controlRows.length,
+          totalPages: controlRows.length ? 1 : 0,
+        },
+      })
+    }
     const sessionTurns =
       state.demoWrites?.length &&
       Array.isArray(body?.filters) &&
@@ -1553,7 +1601,13 @@ export function guideFixture(
       ],
       total: 1,
     })
-  if (path.endsWith("/diagnose/stats") && method === "GET")
+  if (path.endsWith("/diagnose/stats") && method === "GET") {
+    if (state.diagnoseStatsStatus && state.diagnoseStatsStatus !== 200)
+      return {
+        status: state.diagnoseStatsStatus,
+        body: { code: state.diagnoseStatsStatus, message: "Stats unavailable" },
+      }
+    const signalOnly = state.diagnoseStatsSignalOnly === true
     return ok({
       categories: [
         { id: "outcome", name: "outcome" },
@@ -1572,13 +1626,13 @@ export function guideFixture(
           source_complete: true,
           definition_source: "task_snapshot",
           global: {
-            score: 0,
+            score: signalOnly ? null : 0,
             categories: [
               { id: "outcome", name: "outcome", score: null, diagnosers: [] },
               {
                 id: "process",
                 name: "process",
-                score: 0,
+                score: signalOnly ? null : 0,
                 diagnosers: [
                   {
                     uuid: "rule-a",
@@ -1589,8 +1643,8 @@ export function guideFixture(
                     revision: "1.6.0",
                     digest: "tool-success-v3-digest",
                     weight: 1,
-                    score: 0,
-                    score_role: "quality",
+                    score: signalOnly ? null : 0,
+                    score_role: signalOnly ? "signal" : "quality",
                     metrics: [
                       {
                         id: "tool_success_rate",
@@ -1613,6 +1667,7 @@ export function guideFixture(
         },
       ],
     })
+  }
   if (path.endsWith("/diagnose/runs/options"))
     return ok({
       can_execute: !state.denied,

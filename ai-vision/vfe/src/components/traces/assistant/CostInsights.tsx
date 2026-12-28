@@ -542,6 +542,7 @@ export default function CostInsights(props: Props) {
           "data-guide-topic": lastTurn?.reply.topic ?? "",
           "data-guide-rank-mode": lastTurn?.reply.rankMode ?? "",
           "data-guide-model": lastTurn?.reply.model ?? "",
+          "data-guide-period": lastTurn?.reply.period ?? "",
         }}
         route={props.route}
         total={data.totalRows}

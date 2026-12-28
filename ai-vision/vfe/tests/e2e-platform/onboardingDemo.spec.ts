@@ -427,6 +427,12 @@ test("empty space can collect, observe and diagnose demo traces without a model 
     })
     .click()
   await expect(page).toHaveURL(/\/badcase\?/)
+  await expect(
+    page.locator('[data-product-guide="quality-overview"]')
+  ).toHaveAttribute("data-guide-state", "ready", { timeout: 60_000 })
+  await expect(page.locator("main").last()).toContainText(
+    label("diagnose.diagnoser.builtinNamesV3.tool_success")
+  )
   await expect(card).toContainText(label("productGuide.steps.qualityBoard"))
   await capture("12-quality-board")
   await finish.click()

@@ -154,6 +154,17 @@ export function dismissActiveGuideProgress(user: string) {
   }
 }
 
+/** Remove demo-owned scene and assistant query flags while preserving user filters. */
+export function stripDemoTraceQueryParams(params: URLSearchParams) {
+  const demoCostScene = params.get("demo_cost_scene")
+  if (demoCostScene && params.get("scene") === demoCostScene) {
+    params.delete("scene")
+  }
+  params.delete("demo_cost_scene")
+  params.delete("demo_assistant")
+  params.delete("demo_scene")
+}
+
 /** Preserve the selected identity and time window, never another page's detail IDs. */
 export function guideRoute(path: string, search: string) {
   const current = new URLSearchParams(search)
