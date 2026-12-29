@@ -1299,3 +1299,88 @@ class AssistantProjectTests(TestCase):
         flip_srv = self.get(f"{self.url}/{t_flip_srv}")
         self.assertEqual(flip_srv["state"], "answered")
         self.assertIsNone(flip_srv["display_result"])
+
+        # 6d. Conflicting verified_withheld follow-up against server_summary="available"
+        # returns 409 and preserves answered state regardless of arrival order.
+        for order in ("server_before_followup", "server_after_both"):
+            t_mismatch, body, headers, event = self._usage_turn(
+                verdict="good", reason="15 tokens [1]."
+            )
+            initial_browser = event | {"state": "answered"}
+            conflicting_followup = event | {
+                "state": "insufficient",
+                "display_result": "verified_withheld",
+            }
+            if order == "server_before_followup":
+                self.assertEqual(
+                    self.client.post(
+                        self.ask_url, body, format="json", **headers
+                    ).status_code,
+                    200,
+                )
+                self.report(initial_browser)
+                self.assertEqual(
+                    self.client.post(
+                        self.url, conflicting_followup, format="json"
+                    ).status_code,
+                    409,
+                )
+            else:
+                self.report(initial_browser)
+                self.assertEqual(
+                    self.client.post(
+                        self.url, conflicting_followup, format="json"
+                    ).status_code,
+                    409,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        self.ask_url, body, format="json", **headers
+                    ).status_code,
+                    200,
+                )
+            mismatch_item = self.get(f"{self.url}/{t_mismatch}")
+            self.assertEqual(mismatch_item["state"], "answered", msg=order)
+            self.assertIsNone(mismatch_item["display_result"], msg=order)
+            self.assertFalse(mismatch_item["verified_answer"], msg=order)
+
+        # 6e. Matching verified_withheld follow-up when server_summary="withheld" succeeds (200).
+        overlap_rows = [
+            dict(
+                ref=1,
+                parent_ref=None,
+                name="parent",
+                call_type="model",
+                status="ok",
+                start_ms=0,
+                duration_ms=20,
+                tokens=15,
+                model="m",
+            ),
+            dict(
+                ref=2,
+                parent_ref=1,
+                name="child",
+                call_type="model",
+                status="ok",
+                start_ms=5,
+                duration_ms=10,
+                tokens=10,
+                model="m",
+            ),
+        ]
+        t_match_withheld, body, headers, event = self._usage_turn(
+            rows=overlap_rows, verdict="good", reason="25 [1]."
+        )
+        self.assertEqual(
+            self.client.post(self.ask_url, body, format="json", **headers).status_code,
+            200,
+        )
+        self.report(event | {"state": "answered"})
+        self.report(
+            event | {"state": "insufficient", "display_result": "verified_withheld"}
+        )
+        matched_withheld = self.get(f"{self.url}/{t_match_withheld}")
+        self.assertEqual(matched_withheld["state"], "insufficient")
+        self.assertEqual(matched_withheld["display_result"], "verified_withheld")
+        self.assertFalse(matched_withheld["verified_answer"])

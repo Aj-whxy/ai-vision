@@ -1299,6 +1299,7 @@ function Conversation({
                 key={i}
                 {...{ answer, rows, scope, onInspect }}
                 visible={!hidden && !analyzing && !browsing && !inspecting}
+                viewport={scroll}
                 onFilter={
                   i === answers.length - 1 && !pending && !connection
                     ? (filters) => {

@@ -20,6 +20,11 @@ VERIFIED_DISPLAY_RESULTS = (
     "verified_withheld",
     "verified_unavailable",
 )
+_VERIFIED_DISPLAY_TO_SUMMARY = {
+    "verified_answer": "available",
+    "verified_withheld": "withheld",
+    "verified_unavailable": "unavailable",
+}
 DISPLAY_RESULTS = (*STATES, *VERIFIED_DISPLAY_RESULTS)
 VERIFIED_ANSWER_Q = Q(
     mode="model",
@@ -301,11 +306,12 @@ def _merge(ctx, trace_id, fields):
                     return False
             elif fields["state"] in ("failed", "stopped"):
                 return False
-            elif (
-                trace.mode != "model"
-                or trace.server_steps is None
-                or incoming_display not in VERIFIED_DISPLAY_RESULTS
-            ) and fields["state"] != trace.state:
+            elif fields["state"] != trace.state and not (
+                trace.mode == "model"
+                and trace.server_steps is not None
+                and _VERIFIED_DISPLAY_TO_SUMMARY.get(incoming_display)
+                == trace.server_summary
+            ):
                 return False
             trace.display_result = incoming_display
             trace.state = _resolve_state(

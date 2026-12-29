@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { ArrowUpRight, CircleAlert, Workflow } from "lucide-react"
 import { formatDurationMs } from "@/components/traces-otel/format"
@@ -23,6 +23,7 @@ export function TraceAnswer({
   rows,
   scope,
   visible = true,
+  viewport,
   onInspect,
   onFilter,
 }: {
@@ -30,17 +31,18 @@ export function TraceAnswer({
   rows: EvidenceRow[]
   scope: Scope
   visible?: boolean
+  viewport?: RefObject<HTMLDivElement | null>
   onInspect: (id: string) => void
   onFilter?: (filters: CallFilters) => void
 }) {
   const { t, i18n } = useTranslation()
   const { topic, selection, verifiedUsage } = answer
-  const containerRef = useRef<HTMLDivElement>(null)
+  const answerTextRef = useRef<HTMLParagraphElement>(null)
   useEffect(() => {
     const confirm = answer.receipt?.confirmDisplay
-    const el = containerRef.current
+    const el = answerTextRef.current
     if (!visible || !confirm || !el) return
-    const isRenderedVisible = () => {
+    const hasVisibleBox = () => {
       if (el.closest("[hidden]")) return false
       const rects = el.getClientRects()
       return (
@@ -48,20 +50,37 @@ export function TraceAnswer({
         Array.from(rects).some((rect) => rect.width > 0 && rect.height > 0)
       )
     }
-    if (isRenderedVisible()) {
-      confirm()
-      return
+    if (typeof IntersectionObserver !== "undefined") {
+      const observer = new IntersectionObserver(
+        (entries) => {
+          const enteredView = entries.some((entry) => {
+            if (
+              !entry.isIntersecting ||
+              entry.intersectionRect.width <= 0 ||
+              entry.intersectionRect.height <= 0
+            )
+              return false
+            const { top, bottom, left, right } = entry.boundingClientRect
+            return (
+              bottom > 0 &&
+              top < window.innerHeight &&
+              right > 0 &&
+              left < window.innerWidth &&
+              hasVisibleBox()
+            )
+          })
+          if (enteredView) {
+            observer.disconnect()
+            confirm()
+          }
+        },
+        { root: viewport?.current ?? null, threshold: 0 }
+      )
+      observer.observe(el)
+      return () => observer.disconnect()
     }
-    if (typeof ResizeObserver === "undefined") return
-    const observer = new ResizeObserver(() => {
-      if (isRenderedVisible()) {
-        observer.disconnect()
-        confirm()
-      }
-    })
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [visible, answer.receipt])
+    if (hasVisibleBox()) confirm()
+  }, [visible, viewport, answer.receipt])
   // Do not enlarge journal entries or model context when browsing more calls.
   const [expanded, setExpanded] = useState<{ answer: Answer; refs: number[] }>()
   const refs = expanded?.answer === answer ? expanded.refs : answer.refs
@@ -109,10 +128,7 @@ export function TraceAnswer({
       : []
   const showChart = points.length > 1 && points.some((p) => p.value > 0)
   return (
-    <div
-      ref={containerRef}
-      className="space-y-3 text-sm [overflow-wrap:anywhere]"
-    >
+    <div className="space-y-3 text-sm [overflow-wrap:anywhere]">
       <p className="ml-auto w-fit max-w-[90%] rounded-2xl rounded-br-sm bg-muted px-3.5 py-2 whitespace-pre-wrap">
         {answer.question}
       </p>
@@ -143,13 +159,16 @@ export function TraceAnswer({
       )}
       {verifiedUsage ? (
         <p
+          ref={answerTextRef}
           data-testid="recorded-tokens"
           className="rounded-lg border bg-muted/40 px-3 py-2.5 leading-relaxed whitespace-pre-wrap tabular-nums first-line:font-semibold"
         >
           {answer.text}
         </p>
       ) : (
-        <p className="leading-relaxed whitespace-pre-wrap">{answer.text}</p>
+        <p ref={answerTextRef} className="leading-relaxed whitespace-pre-wrap">
+          {answer.text}
+        </p>
       )}
       <InsightResults answer={answer} total={rows.length} />
       {scope !== "spans" &&

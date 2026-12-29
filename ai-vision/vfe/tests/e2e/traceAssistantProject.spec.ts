@@ -1381,3 +1381,228 @@ test("a hidden model reply stays unconfirmed if left unviewed, and confirms once
   )
   expect(fixture.unexpected).toEqual([])
 })
+
+test("an offscreen reply below the chat fold stays unconfirmed until scrolled into view, and confirms once across repeated scrolling", async ({
+  page,
+}) => {
+  await prepare(page)
+  const fixture = await mcpPage(page, {
+    traceDetail: true,
+    navigate: false,
+    spacePermissions: [
+      "telemetry.trace.read",
+      "model_connection.read",
+      "diagnosis.execute",
+    ],
+  })
+  const { reports, recordServerTurn } = await projectApi(page)
+  const model = {
+    uuid: "connection-a",
+    space_uuid: "space-a",
+    name: "Trace review",
+    endpoint: "https://example.invalid/v1",
+    model_name: "review-model",
+    api_key_configured: true,
+    status: "available",
+  }
+  await page.route("**/spaces/space-a/diagnose/model-connections", (route) =>
+    route.fulfill({ json: { code: 0, data: { items: [model], total: 1 } } })
+  )
+
+  let releaseAsk: (() => void) | undefined
+  let askHold: Promise<void> = Promise.resolve()
+  let latestModelTraceId = ""
+  await page.route("**/spaces/space-a/trace-assistant/ask", async (route) => {
+    const req = route.request()
+    const payload = req.postDataJSON() as {
+      total_rows: number
+      rows: Array<{ ref: number; call_type?: string; tokens: number | null }>
+      summary: { tokens_count: number }
+    }
+    const traceId = req.headers()["x-ava-trace-id"]
+    const sessionId = req.headers()["x-ava-session-id"]
+    const turn = Number(req.headers()["x-ava-turn"] || "4")
+    latestModelTraceId = traceId
+    const modelRows = payload.rows.filter((r) => r.call_type === "model")
+    const reportedModels = modelRows.filter((r) => r.tokens !== null)
+    const unknownTypes = payload.rows.filter(
+      (r) => !r.call_type || r.call_type === "unknown"
+    ).length
+    recordServerTurn({
+      trace_id: traceId,
+      session_id: sessionId,
+      turn,
+      created_at: new Date().toISOString(),
+      mode: "model",
+      scope: "spans",
+      topic: "tokens",
+      state: "insufficient",
+      server_state: "insufficient",
+      server_summary: "available",
+      display_result: null,
+      verified_answer: false,
+      total_rows: payload.total_rows,
+      sample_rows: payload.rows.length,
+      citation_count: 0,
+      elapsed_ms: 40,
+      attached: false,
+      version: "ava-v1",
+      source: "signoz",
+      spans: [
+        {
+          span_id: "0000000000000001",
+          parent_span_id: null,
+          name: "assistant.turn",
+          origin: "server",
+          offset_ms: 0,
+          duration_ms: 40,
+          state: "ok",
+        },
+      ],
+    })
+    await askHold
+    return route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          supported: false,
+          answer: "Cannot confirm total tokens.",
+          token_summary: {
+            scope: "loaded",
+            total_rows: payload.total_rows,
+            measured_rows: payload.summary.tokens_count,
+            model_calls: modelRows.length,
+            reported_model_calls: reportedModels.length,
+            missing_model_calls: modelRows.length - reportedModels.length,
+            unknown_call_types: unknownTypes,
+            reported_model_tokens: 15,
+            subtotal_status: "available",
+          },
+        },
+      },
+    })
+  })
+
+  async function returnAtTopWithOffscreenReply() {
+    latestModelTraceId = ""
+    await page.goto(businessUrl)
+    const drawer = page.getByTestId("native-trace-detail")
+    await drawer.getByTestId("trace-assistant-open").click()
+    const assistant = drawer.getByTestId("trace-assistant")
+    const composer = assistant.locator("textarea")
+
+    // Build a long chat with 4 local turns so turn 5 sits below the visible scroll area.
+    await assistant.getByTestId("ask-errors").click()
+    await expect(assistant.getByTestId("assistant-view-trace")).toHaveCount(1)
+    for (let i = 2; i <= 4; i++) {
+      await composer.fill("What failed?")
+      await composer.press("Enter")
+      await expect(assistant.getByTestId("assistant-view-trace")).toHaveCount(i)
+    }
+
+    const connection = assistant.getByTestId("trace-assistant-model")
+    await connection.selectOption(model.uuid)
+    askHold = new Promise<void>((resolve) => {
+      releaseAsk = resolve
+    })
+    await composer.fill("How many tokens were recorded in total?")
+    await composer.press("Enter")
+    await expect.poll(() => latestModelTraceId).not.toBe("")
+
+    // Scroll back to the top and open the first turn's execution inspector while pending.
+    const scroller = assistant.locator('[role="log"]').locator("../..")
+    await scroller.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await assistant.getByTestId("assistant-view-trace").first().click()
+    await expect(assistant.getByTestId("assistant-trace-detail")).toBeVisible()
+    releaseAsk?.()
+    await expect(assistant.getByTestId("question-history-open")).toBeEnabled()
+
+    // Return to chat while staying at the top: the 15-token reply is below the fold.
+    await assistant.getByTestId("question-history-open").click()
+    const subtotal = assistant.getByTestId("recorded-tokens")
+    await expect(subtotal).toBeAttached()
+    const geometry = await subtotal.evaluate((el) => {
+      const pane = el.closest('[role="log"]')?.parentElement?.parentElement
+      const rect = el.getBoundingClientRect()
+      const paneRect = pane?.getBoundingClientRect()
+      return {
+        replyTop: rect.top,
+        paneBottom: paneRect?.bottom ?? 0,
+      }
+    })
+    expect(geometry.replyTop).toBeGreaterThanOrEqual(geometry.paneBottom)
+    return { assistant, scroller, subtotal, modelTraceId: latestModelTraceId }
+  }
+
+  // Path 1: Returning to chat at top without scrolling leaves count at 0 across reload.
+  const unviewed = await returnAtTopWithOffscreenReply()
+  const countUnviewed = () =>
+    reports.filter((r) => r.trace_id === unviewed.modelTraceId).length
+  await page.waitForTimeout(150)
+  expect(countUnviewed()).toBe(0)
+
+  await page.reload()
+  await openHistory(page)
+  const afterReload = page.getByTestId("trace-assistant")
+  await afterReload.getByTestId("assistant-history-traces").click()
+  await afterReload
+    .getByTestId("assistant-trace-state")
+    .selectOption("answered")
+  await afterReload
+    .getByTestId("assistant-trace-verdict")
+    .selectOption("insufficient")
+  await expect(afterReload.getByTestId("assistant-trace-row")).toHaveCount(0)
+  await afterReload.getByTestId("assistant-trace-state").selectOption("")
+  await expect(
+    afterReload.locator(`[data-trace-id="${unviewed.modelTraceId}"]`)
+  ).toHaveAttribute("data-display-result", "browser_unconfirmed")
+
+  // Path 2: Still 0 before scrolling, 1 once scrolled into view, and still 1 after repeated scrolling.
+  const viewed = await returnAtTopWithOffscreenReply()
+  const countViewed = () =>
+    reports.filter((r) => r.trace_id === viewed.modelTraceId).length
+  await page.waitForTimeout(150)
+  expect(countViewed()).toBe(0)
+
+  await viewed.subtotal.scrollIntoViewIfNeeded()
+  await expect.poll(countViewed).toBe(1)
+  expect(reports.find((r) => r.trace_id === viewed.modelTraceId)).toMatchObject(
+    {
+      mode: "model",
+      state: "insufficient",
+      display_result: "verified_answer",
+    }
+  )
+
+  // Repeatedly scrolling away and back must keep confirmation count at 1.
+  for (let i = 0; i < 2; i++) {
+    await viewed.scroller.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await page.waitForTimeout(50)
+    await viewed.subtotal.scrollIntoViewIfNeeded()
+    await page.waitForTimeout(50)
+  }
+  expect(countViewed()).toBe(1)
+
+  await viewed.assistant.getByTestId("question-history-open").click()
+  await viewed.assistant.getByTestId("assistant-history-traces").click()
+  await viewed.assistant
+    .getByTestId("assistant-trace-state")
+    .selectOption("answered")
+  await viewed.assistant
+    .getByTestId("assistant-trace-verdict")
+    .selectOption("insufficient")
+  await expect(viewed.assistant.getByTestId("assistant-trace-row")).toHaveCount(
+    1
+  )
+  await expect(
+    viewed.assistant.locator(`[data-trace-id="${viewed.modelTraceId}"]`)
+  ).toHaveAttribute("data-display-result", "verified_answer")
+  await expect(
+    viewed.assistant.getByTestId("assistant-trace-counts")
+  ).toContainText("Verified despite negative verdict: 1")
+  expect(fixture.unexpected).toEqual([])
+})
