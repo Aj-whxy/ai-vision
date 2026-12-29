@@ -1,4 +1,11 @@
-import { Fragment, useEffect, useRef, useState } from "react"
+import {
+  Fragment,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type Ref,
+} from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   ArrowLeft,
@@ -39,13 +46,14 @@ import { cn } from "@/lib/utils"
 import { useSpace } from "@/contexts/SpaceContext"
 import { useAgent } from "@/contexts/AgentContext"
 import { TelemetryImportResults } from "./TelemetryImportResults"
+import { useImportAgents } from "./useImportAgents"
 import {
   importJobQueryKey,
   importJobsQueryKey,
   telemetryImportApi,
 } from "./api"
 import { DeploymentReadiness, HistoryOriginInfo } from "./DeploymentReadiness"
-import { readinessBlockers } from "./readiness"
+import { isValidImportRate, readinessBlockers } from "./readiness"
 import { ImportIssues, ImportRequestError } from "./feedback"
 import { ImportTargetStep } from "./ImportTargetStep"
 import { LangfuseConnectStep, type TestedSource } from "./LangfuseConnectStep"
@@ -154,6 +162,7 @@ function ImportWorkspace({
   const { agents, disabledAgents, agentTypes } = useAgent()
   const [search, setSearch] = useSearchParams()
   const job = search.get("job")
+  const { data: inventory } = useImportAgents(spaceId, job || "", false)
   const tab = search.get("view") === "history" ? "history" : "new"
   const [created, setCreated] = useState<{
     id: string
@@ -172,7 +181,10 @@ function ImportWorkspace({
     !!job &&
     (selected.data?.state === "draft" || selected.data?.state === "ready") &&
     job === created?.id
+  const setupMounted = (!job && tab === "new") || confirming
+  if (created && !setupMounted) setCreated(undefined)
   const heading = useRef<HTMLHeadingElement>(null)
+  const setup = useRef<ImportSetupHandle>(null)
   const info =
     created?.id === job
       ? created.info
@@ -180,13 +192,18 @@ function ImportWorkspace({
           "telemetry-import-readiness",
           spaceId,
         ])
-  const navigate = (next: string, id?: string) => {
+  const navigate = (
+    next: string,
+    id?: string,
+    options?: { replace?: boolean }
+  ) => {
     const params = new URLSearchParams(search)
     if (id) params.set("job", id)
     else params.delete("job")
     if (next === "history") params.set("view", "history")
     else params.delete("view")
-    setSearch(params, { replace: true })
+    if (params.toString() === search.toString()) return
+    setSearch(params, { replace: options?.replace ?? false })
   }
   useEffect(() => {
     if (heading.current) {
@@ -194,10 +211,11 @@ function ImportWorkspace({
       heading.current.scrollIntoView({ block: "nearest" })
     }
   }, [job, confirming])
-  const inventory = [...agents, ...(disabledAgents ?? [])]
   const resolveTarget: ResolveImportTarget = (uuid, fallbackProduct) => {
-    const active = agents.find((a) => a.uuid === uuid)
-    const disabled = disabledAgents?.find((a) => a.uuid === uuid)
+    const active = (inventory?.agents ?? agents).find((a) => a.uuid === uuid)
+    const disabled = (
+      inventory ? inventory.disabled_agents : disabledAgents
+    )?.find((a) => a.uuid === uuid)
     const matched = active ?? disabled
     const eligible = matched
       ? undefined
@@ -355,19 +373,16 @@ function ImportWorkspace({
             readiness={info}
             resolveTarget={resolveTarget}
             initialError={created?.id === job ? created.error : undefined}
-            onEditScope={confirming ? () => navigate("new") : undefined}
+            onEditScope={
+              confirming
+                ? () => {
+                    setup.current?.reopenScope()
+                    navigate("new")
+                  }
+                : undefined
+            }
             renderResults={(data) => (
-              <TelemetryImportResults
-                job={data}
-                readiness={info}
-                fallbackProduct={
-                  info?.eligible_agents?.find(
-                    (a) => a.uuid === data.target_agent_uuid
-                  )?.agent_product ??
-                  inventory.find((a) => a.uuid === data.target_agent_uuid)
-                    ?.agent_product
-                }
-              />
+              <TelemetryImportResults job={data} readiness={info} />
             )}
           />
         </>
@@ -391,20 +406,15 @@ function ImportWorkspace({
                 {t("telemetryImport.flow.history")}
               </TabsTrigger>
             </TabsList>
-            <TabsContent
-              forceMount
-              value="new"
-              className="min-w-0 data-[state=inactive]:hidden"
-            >
-              {(tab === "new" || confirming) && (
-                <ImportSetup
-                  spaceId={spaceId}
-                  spaceName={spaceName}
-                  onDraftCreated={onDraftCreated}
-                  onDraftChecked={onDraftChecked}
-                  onCreated={onCreated}
-                />
-              )}
+            <TabsContent value="new" className="min-w-0">
+              <ImportSetup
+                ref={setup}
+                spaceId={spaceId}
+                spaceName={spaceName}
+                onDraftCreated={onDraftCreated}
+                onDraftChecked={onDraftChecked}
+                onCreated={onCreated}
+              />
             </TabsContent>
             <TabsContent value="history" className="min-w-0">
               <JobList
@@ -425,13 +435,19 @@ function ImportWorkspace({
   )
 }
 
+interface ImportSetupHandle {
+  reopenScope: () => void
+}
+
 function ImportSetup({
+  ref,
   spaceId,
   spaceName,
   onDraftCreated,
   onDraftChecked,
   onCreated,
 }: {
+  ref?: Ref<ImportSetupHandle>
   spaceId: string
   spaceName: string
   onDraftCreated: (draft: ImportJobDetail, replacedJobUuid?: string) => void
@@ -449,7 +465,7 @@ function ImportSetup({
   const [tested, setTested] = useState<TestedSource | null>(null)
   const [rate, setRate] = useState("5")
   const [replaceJobUuid, setReplaceJobUuid] = useState<string>()
-  const ref = useRef<HTMLDivElement>(null)
+  const stepsRef = useRef<HTMLDivElement>(null)
   const readiness = useQuery({
     queryKey: ["telemetry-import-readiness", spaceId],
     queryFn: ({ signal }) => telemetryImportApi.getReadiness(spaceId, signal),
@@ -461,18 +477,33 @@ function ImportSetup({
   })
   const info = optedIn ? readiness.data : undefined
   const ready = !!info && readinessBlockers(info, "langfuse").length === 0
+  const canOpenScope =
+    ready &&
+    !readiness.isFetching &&
+    !readiness.isError &&
+    !!tested &&
+    isValidImportRate(rate)
+  useImperativeHandle(
+    ref,
+    () => ({
+      reopenScope: () => {
+        setScope(canOpenScope)
+      },
+    }),
+    [canOpenScope]
+  )
   const changeStep = (next: boolean) => {
     setScope(next)
     requestAnimationFrame(() => {
-      ref.current?.focus({ preventScroll: true })
-      ref.current?.scrollIntoView({ block: "nearest" })
+      stepsRef.current?.focus({ preventScroll: true })
+      stepsRef.current?.scrollIntoView({ block: "nearest" })
     })
   }
   return (
     <Card className="gap-0 py-0">
       <CardContent className="px-0">
         <div
-          ref={ref}
+          ref={stepsRef}
           tabIndex={-1}
           className="border-b px-4 py-3.5 outline-none sm:py-6"
         >

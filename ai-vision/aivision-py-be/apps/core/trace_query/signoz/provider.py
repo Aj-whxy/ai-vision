@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import io
 import re
 import tempfile
@@ -40,8 +39,19 @@ from apps.core.trace_query.semantics.observations import (
     span_resource,
     trace_output_state,
 )
-from apps.core.trace_query.native_projection import ProjectedNativeDetail, canonical_trace, io_preview
+from apps.core.trace_query.native_projection import ProjectedNativeDetail, canonical_trace, io_preview, user_id_text
 from apps.core.trace_query.media_visibility import redact_trace_media
+from apps.core.trace_query.signoz.outline_cache import (
+    TraceRevisionProof,
+    build_cached_outline_snapshot,
+    clear_direct_outline_cache,
+    direct_outline_cache_key,
+    direct_outline_trace_scope,
+    get_direct_outline_cache,
+    has_extra_outline_filters,
+    trace_list_metadata_request,
+    validate_trace_list_metadata_proof,
+)
 from apps.core.trace_query.types import (
     BaseTraceQuery,
     ObservationDetailQuery,
@@ -60,15 +70,8 @@ from apps.core.trace_query.types import (
 
 
 logger = logging.getLogger(__name__)
-
-
-def _detail_user_id(value):
-    if isinstance(value, str):
-        return value
-    if isinstance(value, (bool, int)) or isinstance(value, float) and math.isfinite(value):
-        # Encode numbers before the browser parses JSON and rounds large IDs.
-        return json.dumps(value)
-    return None
+_TRACE_PROOF_UNSET = object()
+TRACE_REVISION_PROOF_TIMEOUT_SECONDS = 3
 
 
 def _epoch_millis(value: Any) -> Any:
@@ -914,7 +917,14 @@ class _SigNozClient:
             raise TraceQueryServiceError("Invalid SigNoz response", 3035)
         return payload
 
-    def get(self, path: str, *, params: dict[str, Any] | None = None, pricing_inventory=False) -> dict[str, Any]:
+    def get(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        pricing_inventory=False,
+        timeout: int | float = 30,
+    ) -> dict[str, Any]:
         admit_query()
         headers = self.headers
         if pricing_inventory:
@@ -929,7 +939,7 @@ class _SigNozClient:
                 f"{self.endpoint}{path}",
                 params=params,
                 headers=headers,
-                timeout=30,
+                timeout=timeout,
                 stream=True,
             )
             return self._decode(
@@ -1467,7 +1477,17 @@ class SignozTraceProvider:
             query, client, params, verify_agent=_agent_filter, prices=_prices, view=view
         )
 
-    def _read_trace_detail(self, query, client, params, *, verify_agent=True, prices=None, view=None):
+    def _read_trace_detail(
+        self,
+        query,
+        client,
+        params,
+        *,
+        verify_agent=True,
+        prices=None,
+        view=None,
+        _trace_proof=_TRACE_PROOF_UNSET,
+    ):
         count_params = {key: value for key, value in params.items()
                         if key not in ("fields", "orderBy", "trace_id", "page", "limit", "media_view")}
         path = f"/api/v1/ai-vision/traces/{query.trace_id}"
@@ -1476,71 +1496,86 @@ class SignozTraceProvider:
         if view:
             # The data plane bounds both drawer views, including retries after a flush.
             params = {**params, "view": view}
+        cache = get_direct_outline_cache()
+        trace_proof_before: TraceRevisionProof | None = None
+        if view == "outline" and verify_agent and cache.is_enabled():
+            # Capture the server-side trace revision BEFORE reading the outline so
+            # subsequent direct span lookups can prove no mutation occurred in the
+            # interval [trace_proof_before, trace_proof_after].
+            if _trace_proof is _TRACE_PROOF_UNSET:
+                trace_proof_before = self._read_trace_revision_proof(query, client, params)
+            else:
+                trace_proof_before = _trace_proof
         # Detail and count are separate storage snapshots. A flush between them
         # may add spans; reconcile only a growing, unchanged subset, at most
         # three times. Never retry transport errors, identity/content changes,
         # duplicate IDs, malformed counts or a shrinking trace.
-        for attempt in range(3):
-            result = client.get(path, params=params)
-            spans = result.get("spans") if view else result.get("spans", [])
-            # Pre-outline SigNoz ignores view and returns complete raw rows.
-            # Reuse that bounded response and verify its count via the legacy list.
-            legacy_full = (
-                view == "outline" and "view" not in result and isinstance(spans, list)
-                and bool(spans) and all(isinstance(span, dict) and "payload" in span for span in spans)
-            )
-            if view and (
-                (result.get("view") != view and not legacy_full) or result.get("traceId") != query.trace_id
-                or not isinstance(spans, list)
-                or any(not isinstance(span, dict) or span.get("trace_id") != query.trace_id for span in spans)
-            ):
-                raise TraceQueryServiceError(f"Invalid trace {view}", 3035, reason="invalid_snapshot")
-            self._verify_scope(query, spans, verify_agent=verify_agent)
-            span_ids = [span.get("span_id") for span in spans]
-            if any(not isinstance(sid, str) or not sid for sid in span_ids) or len(set(span_ids)) != len(spans):
-                raise TraceQueryServiceError("Invalid trace span identities; retry", 3035, reason="invalid_snapshot")
-            current = {span.get("span_id"): span for span in spans}
-            if any(current.get(sid) != span for sid, span in previous.items()):
-                raise TraceQueryServiceError(
-                    "Trace changed during detail read; retry", 3035, reason="snapshot_changed"
+        try:
+            for attempt in range(3):
+                result = client.get(path, params=params)
+                spans = result.get("spans") if view else result.get("spans", [])
+                # Pre-outline SigNoz ignores view and returns complete raw rows.
+                # Reuse that bounded response and verify its count via the legacy list.
+                legacy_full = (
+                    view == "outline" and "view" not in result and isinstance(spans, list)
+                    and bool(spans) and all(isinstance(span, dict) and "payload" in span for span in spans)
                 )
-            if not spans and not view:
-                return result
-            if view and not legacy_full:
-                count_result = client.get(path, params={**count_params, "view": "count"})
-                if count_result.get("view") != "count" or count_result.get("traceId") != query.trace_id:
-                    raise TraceQueryServiceError("Invalid trace span count; retry", 3035, reason="invalid_snapshot")
-                count = count_result.get("spanCount")
-            else:
-                listing = client.get("/api/v1/ai-vision/traces", params={
-                    **count_params, "trace_id": query.trace_id, "page": 1, "limit": 1,
-                })
-                rows = listing.get("data")
-                if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-                    raise TraceQueryServiceError("Invalid trace span count; retry", 3035, reason="invalid_snapshot")
-                # Legacy storage can return other trace IDs despite the list filter.
-                matching = [row for row in rows if row.get("trace_id") == query.trace_id]
-                if len(matching) != 1:
-                    raise TraceQueryServiceError("Invalid trace span count; retry", 3035, reason="invalid_snapshot")
-                count = matching[0].get("span_count")
-            if type(count) is not int or count < minimum_count:
+                if view and (
+                    (result.get("view") != view and not legacy_full) or result.get("traceId") != query.trace_id
+                    or not isinstance(spans, list)
+                    or any(not isinstance(span, dict) or span.get("trace_id") != query.trace_id for span in spans)
+                ):
+                    raise TraceQueryServiceError(f"Invalid trace {view}", 3035, reason="invalid_snapshot")
+                self._verify_scope(query, spans, verify_agent=verify_agent)
+                span_ids = [span.get("span_id") for span in spans]
+                if any(not isinstance(sid, str) or not sid for sid in span_ids) or len(set(span_ids)) != len(spans):
+                    raise TraceQueryServiceError("Invalid trace span identities; retry", 3035, reason="invalid_snapshot")
+                current = {span.get("span_id"): span for span in spans}
+                if any(current.get(sid) != span for sid, span in previous.items()):
+                    raise TraceQueryServiceError(
+                        "Trace changed during detail read; retry", 3035, reason="snapshot_changed"
+                    )
+                if not spans and not view:
+                    return result
+                if view and not legacy_full:
+                    count_result = client.get(path, params={**count_params, "view": "count"})
+                    if count_result.get("view") != "count" or count_result.get("traceId") != query.trace_id:
+                        raise TraceQueryServiceError("Invalid trace span count; retry", 3035, reason="invalid_snapshot")
+                    count = count_result.get("spanCount")
+                else:
+                    listing = client.get("/api/v1/ai-vision/traces", params={
+                        **count_params, "trace_id": query.trace_id, "page": 1, "limit": 1,
+                    })
+                    rows = listing.get("data")
+                    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                        raise TraceQueryServiceError("Invalid trace span count; retry", 3035, reason="invalid_snapshot")
+                    # Legacy storage can return other trace IDs despite the list filter.
+                    matching = [row for row in rows if row.get("trace_id") == query.trace_id]
+                    if len(matching) != 1:
+                        raise TraceQueryServiceError("Invalid trace span count; retry", 3035, reason="invalid_snapshot")
+                    count = matching[0].get("span_count")
+                if type(count) is not int or count < minimum_count:
+                    raise TraceQueryServiceError(
+                        "Invalid or shrinking trace count during detail read", 3035, reason="invalid_snapshot"
+                    )
+                if count == len(spans):
+                    if view and not spans:
+                        raise TraceQueryServiceError(f"Empty trace {view}; retry", 3035, reason="invalid_snapshot")
+                    break
+                if count > len(spans) and attempt < 2:
+                    logger.info("Native trace detail snapshot advanced: spans=%d count=%d read=%d",
+                                len(spans), count, attempt + 1)
+                    minimum_count = count
+                    previous = current
+                    continue
                 raise TraceQueryServiceError(
-                    "Invalid or shrinking trace count during detail read", 3035, reason="invalid_snapshot"
+                    "Incomplete trace spans or storage row limit; narrow the time range", 3035,
+                    reason="span_count_mismatch",
                 )
-            if count == len(spans):
-                if view and not spans:
-                    raise TraceQueryServiceError(f"Empty trace {view}; retry", 3035, reason="invalid_snapshot")
-                break
-            if count > len(spans) and attempt < 2:
-                logger.info("Native trace detail snapshot advanced: spans=%d count=%d read=%d",
-                            len(spans), count, attempt + 1)
-                minimum_count = count
-                previous = current
-                continue
-            raise TraceQueryServiceError(
-                "Incomplete trace spans or storage row limit; narrow the time range", 3035,
-                reason="span_count_mismatch",
-            )
+        except TraceQueryServiceError:
+            if view == "outline" and verify_agent:
+                get_direct_outline_cache().invalidate_trace(direct_outline_trace_scope(query, client))
+            raise
         if result.get("spans"):
             result["meta"] = {"complete": True, "expectedSpanCount": len(spans),
                               "from": count_params.get("from"), "to": count_params.get("to"),
@@ -1565,7 +1600,7 @@ class SignozTraceProvider:
             # A complete outline proves span membership, but omits output and
             # error.type. Its status text alone cannot establish cancellation.
             result["semantics"]["outputState"] = "unknown" if is_outline else trace_output_state(canonical["output"], root)
-            result["semantics"]["userId"] = _detail_user_id(canonical["userId"])
+            result["semantics"]["userId"] = user_id_text(canonical["userId"])
             result["semantics"]["ioSources"] = canonical.get("ioSources")
             result["sessionId"] = canonical["sessionId"]
             from apps.core.trace_query.semantics.usage import observation_cost_coverages
@@ -1584,7 +1619,26 @@ class SignozTraceProvider:
                     span.get("attributes"), dict
                 ):
                     span["attributes"]["langfuse.trace.tags"] = root["attributes"].get("langfuse.trace.tags", [])
-            return ProjectedNativeDetail(result, canonical, project_id=str(query.space.uuid), prices=prices)
+            projected = ProjectedNativeDetail(result, canonical, project_id=str(query.space.uuid), prices=prices)
+            if view == "outline" and verify_agent:
+                cache_key = direct_outline_cache_key(
+                    query, client, params, prices, verify_agent=verify_agent
+                )
+                snapshot = build_cached_outline_snapshot(
+                    projected,
+                    snapshot_identity_fn=_span_snapshot_identity,
+                    source_revision_fn=_span_source_revision,
+                    trace_scope=direct_outline_trace_scope(query, client),
+                    trace_proof=trace_proof_before,
+                    exact_span_count=not has_extra_outline_filters(
+                        params, query.agent_uuid
+                    ),
+                )
+                if snapshot is not None:
+                    cache.put(cache_key, snapshot)
+                else:
+                    cache.invalidate(cache_key)
+            return projected
         return result
 
     _span_resource = staticmethod(span_resource)
@@ -2153,6 +2207,94 @@ class SignozTraceProvider:
         detail = self.get_trace_detail(TraceDetailQuery(query.space, query.user, query.query_params, query.trace_id))
         return {"spans": [span for span in detail["spans"] if span.get("span_id") in span_ids]}
 
+    clear_outline_cache = staticmethod(clear_direct_outline_cache)
+
+    @staticmethod
+    def _read_trace_revision_proof(
+        query: BaseTraceQuery,
+        client: _SigNozClient,
+        params: dict[str, Any],
+    ) -> TraceRevisionProof | None:
+        """Fetch and verify the scoped trace's server-side revision proof.
+
+        Uses ``GET /api/v1/ai-vision/traces/read-model/list-metadata`` which reads
+        the trace's monotonic ``source_revision`` and ``maintenance_generation``
+        without loading span bodies. Returns ``None`` (fail closed) whenever the
+        optional proof is unavailable, timed out, malformed, or fails validation.
+        Auth/permission, rate-limit, and capacity errors still propagate.
+        """
+        request = trace_list_metadata_request(query, params)
+        if request is None:
+            return None
+        try:
+            proof = client.get(
+                "/api/v1/ai-vision/traces/read-model/list-metadata",
+                params=request,
+                timeout=TRACE_REVISION_PROOF_TIMEOUT_SECONDS,
+            )
+        except TraceQueryServiceError as exc:
+            if exc.code == 3019:
+                return None
+            if exc.code == 3035:
+                logger.warning(
+                    "Optional trace revision proof could not be decoded (code=%s); falling back to fresh outline",
+                    exc.code,
+                )
+                return None
+            raise
+        except requests.HTTPError as exc:
+            status = getattr(exc.response, "status_code", None)
+            if status in (400, 404, 405, 408):
+                return None
+            if type(status) is int and 500 <= status < 600:
+                logger.warning(
+                    "Optional trace revision proof failed with HTTP %s; falling back to fresh outline",
+                    status,
+                )
+                return None
+            raise
+        except requests.RequestException as exc:
+            logger.warning(
+                "Optional trace revision proof request failed (%s); falling back to fresh outline",
+                type(exc).__name__,
+            )
+            return None
+        return validate_trace_list_metadata_proof(
+            proof,
+            space_id=request["space_id"],
+            trace_id=request["trace_id"],
+            from_ms=request["from"],
+            to_ms=request["to"],
+            user=params.get("user"),
+            agent_product=params.get("agent_product"),
+            agent_uuid=query.agent_uuid,
+        )
+
+    @staticmethod
+    def _matches_cached_outline(snapshot, spans, model_spans) -> bool:
+        for span in model_spans:
+            if span["span_id"] not in snapshot.observation_ids:
+                return False
+        for span in spans:
+            if span.get("start_time_unix_nano") is None:
+                continue
+            sid = span["span_id"]
+            cached_span = snapshot.spans.get(sid)
+            if cached_span is None:
+                return False
+            revision = _span_source_revision(span)
+            if not revision or revision != cached_span.source_revision:
+                return False
+            expected_identity = cached_span.snapshot_identity
+            reconciled = _reconciled_pilot_tool_status(
+                {"status": {"code": cached_span.status_code}}, span
+            )
+            if reconciled is not None:
+                expected_identity = expected_identity[:8] + (reconciled, expected_identity[9])
+            if expected_identity != _span_snapshot_identity(span):
+                return False
+        return True
+
     def _add_direct_span_usage(self, query, client, params, spans):
         from apps.core.trace_query.semantics.observations import project_observation
         from apps.core.trace_query.semantics.usage import observation_cost_coverages
@@ -2169,10 +2311,58 @@ class SignozTraceProvider:
             return
 
         # A single span cannot prove it owns a measurement. Read bounded
-        # ancestry and validate its completeness before attaching pricing.
+        # ancestry and validate its completeness before attaching pricing,
+        # reusing a verified cached outline only when scope, pricing, span
+        # identity, per-span revision, and the full scoped trace's server-side
+        # (maintenance_generation, source_revision, span_count) all match.
         prices = get_space_model_prices(query.space)
+        cache = get_direct_outline_cache()
+        cache_key = direct_outline_cache_key(
+            query, client, params, prices, verify_agent=True
+        )
+        cached_outline = cache.get(cache_key)
+        trace_proof_for_refresh: Any = _TRACE_PROOF_UNSET
+        if cached_outline is not None:
+            if self._matches_cached_outline(cached_outline, spans, model_spans):
+                current_proof = self._read_trace_revision_proof(query, client, params)
+                trace_proof_for_refresh = current_proof
+                if (
+                    current_proof is not None
+                    and (
+                        current_proof.maintenance_generation,
+                        current_proof.source_revision,
+                    )
+                    == cached_outline.trace_revision
+                    and current_proof.span_count == cached_outline.trace_span_count
+                ):
+                    direct_calls = {
+                        span["span_id"]: project_observation(
+                            span, project_id=project_id, prices=prices
+                        )
+                        for span in spans
+                        if span.get("start_time_unix_nano") is not None
+                    }
+                    context = [
+                        direct_calls.get(item["id"], item)
+                        for item in cached_outline.observations
+                    ]
+                    coverages = observation_cost_coverages(context)
+                    for span in model_spans:
+                        sid = span["span_id"]
+                        span["usage"] = direct_calls[sid]["usage"]
+                        span["costCoverage"] = coverages[sid]
+                    return
+            cache.invalidate(cache_key)
+
         trace_query = TraceDetailQuery(query.space, query.user, query.query_params, query.trace_id)
-        outline = self._read_trace_detail(trace_query, client, params, prices=prices, view="outline")
+        outline = self._read_trace_detail(
+            trace_query,
+            client,
+            params,
+            prices=prices,
+            view="outline",
+            _trace_proof=trace_proof_for_refresh,
+        )
         outline_spans = {span["span_id"]: span for span in outline["spans"]}
         direct_calls = {}
         matching_revisions = set()

@@ -7889,7 +7889,7 @@
         "no_verified_writes": "任务已结束，没有已验证的写入（{{unchanged}} 个原已存在，{{exceptions}} 个异常）。"
       },
       "openNative": "打开原生 Trace",
-      "scopeUnavailable": "无法确定此 Trace 的目标 Agent。",
+      "scopeUnavailable": "目标 Agent 不可用",
       "boundsUnavailable": "无法取得已验证的 Trace 时间范围，当前页无法跳转到原生 Trace。",
       "incompleteSource": "源数据不完整 · {{reason}}",
       "observedRange": "实际观测范围",
@@ -8084,8 +8084,8 @@
       "to": "结束时间（不含）",
       "timezone": "请输入 {{zone}} 时区的时间，系统会转换为 UTC 提交。结束时间必须至少早于当前时间 1 小时，以便数据源完成写入。",
       "testFirst": "创建草稿前，请测试数据源连接并选择项目。",
-      "createCheck": "创建草稿并检查",
-      "checking": "正在准备并检查草稿…"
+      "createCheck": "检查导入范围",
+      "checking": "正在检查导入范围…"
     },
     "jobs": {
       "title": "查看已有及进行中的导入",
@@ -8190,6 +8190,8 @@
       "telemetry_import_worker_error": "导入 Worker 意外停止。请联系部署运维人员检查此任务的后端日志后重试。",
       "unknownCode": "导入请求失败（{{code}}）。",
       "target_agent_unavailable": "目标 Agent 在此空间中不可用。请选择有权使用的活跃或待接入 Agent。",
+      "target_agent_not_found": "当前空间中找不到目标 Agent。请选择其他 Agent。",
+      "target_agent_not_owned": "请选择你在当前空间中拥有的 Agent 作为导入目标。",
       "target_datasource_unavailable": "目标 Agent 需要已启用且包含 agent_product_filter 的 SigNoz Trace 数据源。",
       "space_import_already_active": "此空间已有活动或暂停中的导入。请先完成或取消该任务。",
       "multiple_backend_replicas": "此导入 Worker 需要单个后端副本。",
@@ -8222,6 +8224,7 @@
       "source_credentials_unavailable": "后端无法读取任务保存的数据源凭据。",
       "telemetry_import_disabled": "历史导入已停用。请在后端设置 AIVISION_TELEMETRY_IMPORT_ENABLED=true 并重启，再运行导入。",
       "telemetry_import_check_required": "启动导入前请重新检查。",
+      "telemetry_import_preflight_blocked": "导入前检查未通过。请检查导入设置后重试。",
       "telemetry_import_changed_during_check": "检查期间任务状态发生变化。请刷新任务并重新检查。",
       "telemetry_import_journal_expired": "Trace 日志已在任务关闭 30 天后过期。",
       "telemetry_import_bounds_unavailable": "已验证 Trace 的时间边界不可用。",

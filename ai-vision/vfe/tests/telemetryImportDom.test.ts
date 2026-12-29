@@ -10,9 +10,12 @@ import ts from "typescript"
 
 import type { V2SpaceAgentsResponse } from "../src/agents/lib/observabilityV2Api.ts"
 import type { AgentType } from "../src/contexts/AgentContext.tsx"
+import { importRefreshInterval } from "../src/features/telemetry-import/jobProgress.ts"
 import {
+  dateTimeInputStep,
   localDateTime,
   presetWindowRange,
+  retainDateTimeInputStep,
 } from "../src/features/telemetry-import/windowRange.ts"
 import { deriveMappedSessionId } from "../src/features/telemetry-import/sessionMapping.ts"
 import {
@@ -155,10 +158,12 @@ async function fixture({
   reportExpired = false,
   exportExpired = false,
   disabledTarget,
+  activeAgentTypeId,
   activeAgentName,
   activeAgentCustomName,
   agentTypes = [],
   eligibleAgents,
+  cutoverTimestamp,
 }: {
   role?: number
   personal?: boolean
@@ -174,10 +179,12 @@ async function fixture({
   reportExpired?: boolean
   exportExpired?: boolean
   disabledTarget?: NonNullable<V2SpaceAgentsResponse["disabled_agents"]>[number]
+  activeAgentTypeId?: number | null
   activeAgentName?: string
   activeAgentCustomName?: string | null
   agentTypes?: AgentType[]
   eligibleAgents?: EligibleAgent[]
+  cutoverTimestamp?: string
 } = {}) {
   const dom = new JSDOM("<div id='root'></div>", {
     url: `https://vision.example${path}`,
@@ -227,8 +234,13 @@ async function fixture({
     blocked,
     staleOnStart,
     traceStatus,
+    targetDisabled: !!disabledTarget,
+    agentReads: 0,
+    agentReadFails: false,
     savedSourceId: saved ? 42 : (null as number | null),
     detail: {} as Partial<ImportJobDetail>,
+    detailFailure: undefined as "network" | number | undefined,
+    detailRetryAfter: undefined as string | undefined,
     listSnapshot: undefined as ImportJobSummary | undefined,
     sessionMatch: false,
     sessionFilter: mappedSession,
@@ -411,6 +423,14 @@ async function fixture({
       return ok(created)
     }
     if (method === "GET" && url === `${base}/${jobId}`) {
+      const failure = observed.detailFailure
+      if (failure === "network") throw new TypeError("Failed to fetch")
+      if (failure) {
+        const headers = new Headers()
+        if (observed.detailRetryAfter)
+          headers.set("Retry-After", observed.detailRetryAfter)
+        return new Response(null, { status: failure, headers })
+      }
       const snapshot = job()
       const gate = observed.detailResponseGate
       if (gate) {
@@ -598,7 +618,12 @@ async function fixture({
       return ok(updated)
     }
     if (url.endsWith("/signoz/traces/list")) {
-      const timestamp = BigInt(Date.now() - 3 * 60 * 60 * 1000) * 1000000n
+      const timestamp =
+        BigInt(
+          cutoverTimestamp
+            ? Date.parse(cutoverTimestamp)
+            : Date.now() - 3 * 60 * 60 * 1000
+        ) * 1000000n
       return ok({
         meta: { complete: true },
         data: [
@@ -649,6 +674,7 @@ async function fixture({
       useAgent: () => ({
         agents: agents.map((agent) => ({
           ...agent,
+          agent_type_id: activeAgentTypeId,
           name: activeAgentName ?? agent.name,
           custom_name: activeAgentCustomName,
         })),
@@ -665,6 +691,17 @@ async function fixture({
     "./OperationLogs": { default: empty },
     "./UnifiedKeysSection": { default: empty },
     "@/agents/lib/observabilityV2Api": {
+      getSpaceAgents: async (spaceId: string) => {
+        assert.equal(spaceId, space.id)
+        observed.agentReads++
+        if (observed.agentReadFails) throw new Error("Inventory unavailable")
+        return {
+          agents: observed.targetDisabled
+            ? []
+            : [{ ...agent, agent_type_id: activeAgentTypeId }],
+          disabled_agents: observed.targetDisabled ? [agent] : [],
+        }
+      },
       getDatasourceConfig: async () => ({
         traceSources: ["langfuse"],
         eventSources: [],
@@ -749,8 +786,10 @@ async function fixture({
     require("react-dom/client") as typeof import("react-dom/client")
   const root = createRoot(document.querySelector("#root")!)
   let currentLocation = ""
+  let navigateRouter: ReturnType<typeof router.useNavigate> | undefined
   function RoutedPage() {
     const { pathname, search } = router.useLocation()
+    navigateRouter = router.useNavigate()
     currentLocation = pathname + search
     return createElement(Page, { space, agentProduct: "langfuse" })
   }
@@ -789,6 +828,20 @@ async function fixture({
     button,
     flush,
     location: () => currentLocation,
+    async goBack() {
+      assert.ok(navigateRouter)
+      await act(async () => {
+        void navigateRouter!(-1)
+      })
+      await flush()
+    },
+    async goForward() {
+      assert.ok(navigateRouter)
+      await act(async () => {
+        void navigateRouter!(1)
+      })
+      await flush()
+    },
     async flushUntil(condition: () => boolean, milliseconds = 1000) {
       const deadline = Date.now() + milliseconds
       while (!condition() && Date.now() < deadline) await flush(20)
@@ -1486,6 +1539,7 @@ test("active Session filters poll, refetch on repeat submission, and refresh wit
   await ui.flushUntil(() => ui.text().includes(traceB), 5500)
   assert.equal(ui.observed.state, "running")
   assert.equal(filtered().length, 2)
+  assert.equal(ui.observed.agentReads, 1)
 
   ui.observed.sessionMatch = false
   await ui.click("traces.filter")
@@ -1497,6 +1551,7 @@ test("active Session filters poll, refetch on repeat submission, and refresh wit
   await ui.click("jobs.refresh")
   await ui.flushUntil(() => ui.text().includes(traceB))
   assert.equal(filtered().length, 4)
+  assert.equal(ui.observed.agentReads, 2)
   assert.ok(unfiltered().length > firstPageRequests)
   assert.match(ui.text(), new RegExp(mappedSession))
   assert.equal(document.querySelector("textarea")?.value, raw)
@@ -1574,6 +1629,120 @@ test("a polled completion immediately updates cached history and Refresh job als
   )
 })
 
+for (const { scenario, typeId, disabledTarget, detail, canOpen } of [
+  { scenario: "a valid Agent type ID", typeId: 1, canOpen: true },
+  { scenario: "an explicit null Agent type ID", typeId: null, canOpen: false },
+  { scenario: "an omitted Agent type ID", canOpen: true },
+  {
+    scenario: "a missing job product",
+    detail: { target_agent_product: undefined },
+    canOpen: true,
+  },
+  {
+    scenario: "a disabled target and no job product",
+    disabledTarget: {
+      uuid: seed.target_agent_uuid,
+      agent_product: seed.target_agent_product,
+    },
+    detail: { target_agent_product: undefined },
+    canOpen: false,
+  },
+  {
+    scenario: "a missing target",
+    detail: { target_agent_uuid: "deleted-agent" },
+    canOpen: false,
+  },
+]) {
+  test(`verified Trace navigation for a historical job with ${scenario}`, async (context) => {
+    const ui = await fixture({
+      state: "completed",
+      traceStatus: "verified_available",
+      activeAgentTypeId: typeId,
+      disabledTarget,
+    })
+    context.after(ui.close)
+    if (detail) ui.observed.detail = detail
+    await ui.click("flow.history")
+    await ui.openJob()
+    await ui.flushUntil(
+      () =>
+        ui.text().includes("traces.openNative") ||
+        ui.text().includes("traces.scopeUnavailable")
+    )
+
+    const link = document.querySelector<HTMLAnchorElement>('a[href^="/trace?"]')
+    if (canOpen) {
+      assert.ok(link)
+      const { searchParams } = new URL(link.href)
+      assert.equal(searchParams.get("agent_uuid"), seed.target_agent_uuid)
+      assert.equal(searchParams.get("agent"), seed.target_agent_product)
+    } else {
+      assert.equal(link?.href, undefined)
+      assert.match(ui.text(), /traces\.scopeUnavailable/)
+    }
+  })
+}
+
+for (const wasDisabled of [true, false]) {
+  test(`verified Trace links reflect a target ${wasDisabled ? "re-enabled" : "disabled"} after page load and recheck on job refresh`, async (context) => {
+    const ui = await fixture({
+      state: "completed",
+      traceStatus: "verified_available",
+      disabledTarget: wasDisabled
+        ? {
+            uuid: seed.target_agent_uuid,
+            agent_product: seed.target_agent_product,
+          }
+        : undefined,
+    })
+    context.after(ui.close)
+    const checkTarget = async (disabled: boolean) => {
+      const link = () =>
+        document.querySelector<HTMLAnchorElement>('a[href^="/trace?"]')
+      await ui.flushUntil(() =>
+        disabled ? ui.text().includes("traces.scopeUnavailable") : !!link()
+      )
+      assert.equal(!!link(), !disabled)
+      if (!disabled) {
+        assert.equal(
+          new URL(link()!.href).searchParams.get("agent_uuid"),
+          seed.target_agent_uuid
+        )
+      }
+      assert.equal(ui.text().includes("target.disabled"), disabled)
+    }
+    await ui.click("flow.history")
+    assert.equal(ui.observed.agentReads, 0)
+    ui.observed.targetDisabled = !wasDisabled
+    await ui.openJob()
+    await checkTarget(!wasDisabled)
+    assert.equal(ui.observed.agentReads, 1)
+    ui.observed.targetDisabled = wasDisabled
+    await ui.click("jobs.refresh")
+    await checkTarget(wasDisabled)
+    assert.equal(ui.observed.agentReads, 2)
+  })
+}
+
+test("a failed target check keeps verified IDs visible and recovers on job refresh", async (context) => {
+  const ui = await fixture({
+    state: "completed",
+    traceStatus: "verified_available",
+  })
+  context.after(ui.close)
+  ui.observed.agentReadFails = true
+  await ui.click("flow.history")
+  await ui.openJob()
+  await ui.flushUntil(() => ui.text().includes("appState.agentsFailed"))
+  assert.ok(ui.text().includes(traceA))
+  assert.equal(document.querySelector('a[href^="/trace?"]'), null)
+  assert.equal(ui.observed.agentReads, 1)
+  ui.observed.agentReadFails = false
+  await ui.click("jobs.refresh")
+  await ui.flushUntil(() => !!document.querySelector('a[href^="/trace?"]'))
+  assert.equal(ui.observed.agentReads, 2)
+})
+
 test("running import enables the trace panel on verification, pages results and filters only by the mapped Session ID", async (context) => {
   const ui = await fixture({ path: jobRoute, state: "running" })
   context.after(ui.close)
@@ -1581,6 +1750,7 @@ test("running import enables the trace panel on verification, pages results and 
     ui.text().includes("traces.status.pending_verification")
   )
   assert.equal(document.querySelector("textarea"), null)
+  assert.equal(ui.observed.agentReads, 0)
   assert.match(ui.text(), /results\.writeBackoffs/)
   assert.match(ui.text(), /results\.readbackBackoffs/)
   await ui.click("results.runtime")
@@ -1650,6 +1820,7 @@ test("running import enables the trace panel on verification, pages results and 
   await ui.click("traces.clear")
   assert.equal(document.querySelector("textarea")?.value, "")
   assert.match(ui.text(), new RegExp(traceA))
+  assert.equal(ui.observed.agentReads, 1)
 })
 
 for (const traceStatus of [
@@ -1674,6 +1845,7 @@ for (const traceStatus of [
       ui.text().includes(`telemetryImport.traces.${message}`)
     )
     assert.equal(document.querySelector('a[href^="/trace?"]'), null)
+    assert.equal(ui.observed.agentReads, 0)
   })
 }
 
@@ -2016,13 +2188,31 @@ test("preset windows preserve local midnight within the UTC duration limit", () 
       process.env.TZ = zone
       const nowMs = Date.parse(now)
       const { from, to } = presetWindowRange(30, nowMs, 30)
-      assert.equal(from, `${expectedFrom}:00.000`, now)
-      assert.equal(to, `${expectedTo}:00.000`, now)
+      assert.equal(from, expectedFrom, now)
+      assert.equal(to, expectedTo, now)
+      assert.equal(dateTimeInputStep(from), undefined, now)
+      assert.equal(dateTimeInputStep(to), undefined, now)
       const elapsed = Date.parse(to) - Date.parse(from)
       assert.equal(elapsed, expectedHours * 3_600_000, now)
       assert.ok(elapsed > 0 && elapsed <= 720 * 3_600_000, now)
       assert.ok(Date.parse(to) <= nowMs - 3_600_000, now)
     }
+    process.env.TZ = "UTC"
+    assert.equal(
+      localDateTime(Date.parse("2026-12-11T00:00:00.000Z")),
+      "2026-12-11T00:00"
+    )
+    assert.equal(dateTimeInputStep("2026-12-11T00:00"), undefined)
+    assert.equal(
+      localDateTime(Date.parse("2026-12-11T00:00:15.000Z")),
+      "2026-12-11T00:00:15"
+    )
+    assert.equal(dateTimeInputStep("2026-12-11T00:00:15"), "1")
+    assert.equal(
+      localDateTime(Date.parse("2026-12-11T00:00:15.345Z")),
+      "2026-12-11T00:00:15.345"
+    )
+    assert.equal(dateTimeInputStep("2026-12-11T00:00:15.345"), "0.001")
   } finally {
     if (previousTZ === undefined) delete process.env.TZ
     else process.env.TZ = previousTZ
@@ -2742,6 +2932,90 @@ test("start conflict prompts for Check and lifecycle consequences are confirmed 
   )
 })
 
+async function pollingJob(context: TestContext, state: ImportJobState) {
+  context.mock.timers.enable({
+    apis: ["Date", "setInterval", "setTimeout"],
+    now: Date.parse(start),
+  })
+  const ui = await fixture({ path: jobRoute, state })
+  context.after(ui.close)
+  const tick = async (ms: number) => {
+    await act(async () => context.mock.timers.tick(ms))
+    // Flush React Query's notifications after the request settles.
+    await act(async () => context.mock.timers.tick(0))
+  }
+  const reads = () =>
+    ui.requests.filter(({ url }) => url === `${base}/${jobId}`).length
+  await tick(0)
+  assert.ok(ui.button("jobs.refresh"))
+  return { ui, tick, reads }
+}
+
+for (const [state, failure, automatic] of [
+  ["queued", "network", true],
+  ["running", 408, true],
+  ["running", 429, true],
+  ["running", 503, true],
+  ["running", 403, false],
+  ["running", 404, false],
+] as const) {
+  test(`${state} detail recovers ${automatic ? "automatically" : "on manual refresh"} after ${failure} failure`, async (context) => {
+    const { ui, tick, reads } = await pollingJob(context, state)
+    const warning = "telemetryImport.jobs.refreshFailed"
+
+    ui.observed.detailFailure = failure
+    await tick(importRefreshInterval)
+    await tick(1_000)
+    await tick(2_000)
+    assert.ok(ui.text().includes(warning))
+    assert.ok(ui.text().includes(`telemetryImport.status.${state}`))
+    assert.equal(reads(), 4) // Initial load, failed poll and two retries.
+
+    ui.observed.detailFailure = undefined
+    ui.observed.state = "completed"
+    await tick(importRefreshInterval)
+    assert.equal(reads(), automatic ? 5 : 4)
+    if (!automatic) {
+      await act(async () => ui.button("jobs.refresh")?.click())
+      await tick(0)
+    }
+    assert.ok(ui.text().includes("telemetryImport.status.completed"))
+    assert.ok(!ui.text().includes(warning))
+    await tick(importRefreshInterval)
+    assert.equal(reads(), 5)
+  })
+}
+
+for (const status of [429, 503]) {
+  test(`detail respects Retry-After on ${status} for both retries and the next poll`, async (context) => {
+    const { ui, tick, reads } = await pollingJob(context, "running")
+    ui.observed.detailFailure = status
+    const failAfter = async (ms: number) => {
+      ui.observed.detailRetryAfter =
+        status === 429 ? "60" : new Date(Date.now() + ms + 60_000).toUTCString()
+      await tick(ms)
+    }
+    await failAfter(importRefreshInterval)
+    for (const count of [2, 3]) {
+      await tick(59_999)
+      assert.equal(reads(), count)
+      await failAfter(1)
+    }
+    assert.ok(ui.text().includes("telemetryImport.jobs.refreshFailed"))
+    ui.observed.detailFailure = undefined
+    await tick(59_999)
+    assert.equal(reads(), 4)
+    await tick(1)
+    assert.equal(reads(), 5)
+    assert.ok(!ui.text().includes("telemetryImport.jobs.refreshFailed"))
+    ui.observed.state = "completed"
+    await tick(importRefreshInterval)
+    assert.ok(ui.text().includes("telemetryImport.status.completed"))
+    await tick(importRefreshInterval)
+    assert.equal(reads(), 6)
+  })
+}
+
 test("active detail polls and offers retry only when a failed delivery is eligible", async (context) => {
   const ui = await fixture({
     path: "/settings/telemetry-import?job=job-a",
@@ -2811,4 +3085,442 @@ test("Langfuse onboarding waits for verification before showing the admin shortc
   const ui = await fixture({ screen: "onboarding", verified: false })
   context.after(ui.close)
   assert.equal(ui.link(), null)
+})
+
+test("browser Back returns from job detail to import history and then to new import", async (context) => {
+  const ui = await fixture({ state: "ready" })
+  context.after(ui.close)
+  assert.equal(ui.location(), "/settings/telemetry-import")
+  await ui.click("flow.history")
+  assert.equal(ui.location(), "/settings/telemetry-import?view=history")
+  await ui.openJob()
+  assert.equal(
+    ui.location(),
+    `/settings/telemetry-import?view=history&job=${jobId}`
+  )
+  assert.ok(ui.button("actions.start"))
+
+  await ui.goBack()
+  assert.equal(ui.location(), "/settings/telemetry-import?view=history")
+  assert.ok(ui.button("jobs.inspectProject"))
+
+  await ui.goBack()
+  assert.equal(ui.location(), "/settings/telemetry-import")
+  assert.ok(ui.button("flow.checkEnv"))
+})
+
+test("step 1 validates rate limit inline and disables Next until valid", async (context) => {
+  const ui = await fixture()
+  context.after(ui.close)
+  await ui.click("flow.checkEnv")
+  await ui.click("connect.test")
+  assert.equal(ui.button("flow.next")?.disabled, false)
+
+  const rateInput = () =>
+    document.querySelector<HTMLInputElement>("#import-langfuse-rate")!
+  const errorNode = () => document.querySelector("#import-langfuse-rate-error")
+
+  for (const invalid of ["0", "", "-1", "0.05"]) {
+    await ui.input("import-langfuse-rate", invalid)
+    assert.equal(ui.button("flow.next")?.disabled, true)
+    assert.equal(rateInput().getAttribute("aria-invalid"), "true")
+    assert.equal(
+      errorNode()?.textContent,
+      "telemetryImport.issues.invalid_rate_limit"
+    )
+    assert.equal(rateInput().closest("details")?.open, true)
+  }
+
+  await ui.input("import-langfuse-rate", "0.1")
+  assert.equal(ui.button("flow.next")?.disabled, false)
+  assert.equal(rateInput().getAttribute("aria-invalid"), null)
+  assert.equal(errorNode(), null)
+  await ui.click("flow.next")
+  assert.ok(document.querySelector("#import-from"))
+})
+
+test("switching to import history clears in-memory manual credentials", async (context) => {
+  const ui = await fixture()
+  context.after(ui.close)
+  await ui.click("flow.checkEnv")
+  await ui.click("flow.manual")
+  await ui.input("import-langfuse-secret", "manual-secret")
+  assert.equal(
+    document.querySelector<HTMLInputElement>("#import-langfuse-secret")?.value,
+    "manual-secret"
+  )
+
+  await ui.click("flow.history")
+  assert.equal(document.querySelector("#import-langfuse-secret"), null)
+  await ui.click("flow.new")
+  assert.ok(ui.button("flow.checkEnv"))
+  assert.equal(document.querySelector("#import-langfuse-secret"), null)
+})
+
+test("attempting to collapse Advanced settings with an invalid rate does not collapse on first valid digit", async (context) => {
+  const ui = await fixture()
+  context.after(ui.close)
+  await ui.click("flow.checkEnv")
+  await ui.click("connect.test")
+
+  const summary = [...document.querySelectorAll("summary")].find((el) =>
+    el.textContent?.includes("telemetryImport.connect.advanced")
+  )
+  assert.ok(summary)
+  const details = summary.closest("details")
+  assert.ok(details)
+  const rateInput = () =>
+    document.querySelector<HTMLInputElement>("#import-langfuse-rate")!
+
+  // Open Advanced settings, clear rate, then attempt to collapse.
+  await act(async () => summary.click())
+  assert.equal(details.open, true)
+  await ui.input("import-langfuse-rate", "")
+  assert.equal(ui.button("flow.next")?.disabled, true)
+
+  await act(async () => summary.click())
+  assert.equal(details.open, true)
+  assert.equal(ui.button("flow.next")?.disabled, true)
+
+  // Refocus and enter "1.5" sequentially ("1" flips rateValid -> true).
+  await act(async () => rateInput().focus())
+  assert.equal(document.activeElement, rateInput())
+  await ui.input("import-langfuse-rate", "1")
+  assert.equal(details.open, true)
+  assert.equal(document.activeElement, rateInput())
+  await ui.input("import-langfuse-rate", "1.5")
+  assert.equal(details.open, true)
+  assert.equal(rateInput().value, "1.5")
+  assert.equal(document.activeElement, rateInput())
+  assert.equal(ui.button("flow.next")?.disabled, false)
+
+  // Once valid, clicking summary collapses normally.
+  await act(async () => summary.click())
+  assert.equal(details.open, false)
+
+  // Continue to Step 2 and verify rate_limit_rps: 1.5 is submitted.
+  await ui.click("flow.next")
+  await ui.select("import-agent", "Native Agent")
+  await ui.click("flow.days")
+  await ui.click("target.createCheck")
+  const create = ui.requests.find(
+    ({ method, url }) => method === "POST" && url === base
+  )
+  assert.equal(create?.body?.rate_limit_rps, 1.5)
+})
+
+test("leaving setup to Import history clears stale Step 3 confirmation before Browser Back", async (context) => {
+  const ui = await fixture({ blocked: true })
+  context.after(ui.close)
+
+  // Manual connection -> Step 2 -> Step 3 (blocked draft offering Edit scope).
+  await ui.click("flow.checkEnv")
+  await ui.click("flow.manual")
+  await ui.input("import-langfuse-host", "https://history.example")
+  await ui.input("import-langfuse-public", "test-public")
+  await ui.input("import-langfuse-secret", "test-secret")
+  await ui.click("connect.test")
+  await ui.click("flow.next")
+  await ui.select("import-agent", "Native Agent")
+  await ui.click("flow.days")
+  await ui.click("target.createCheck")
+  assert.equal(
+    ui.location(),
+    `/settings/telemetry-import?job=${jobId}&view=history`
+  )
+  assert.ok(ui.button("flow.editScope"))
+
+  // Edit scope returns to Step 2 while setup is still mounted.
+  await ui.click("flow.editScope")
+  assert.equal(ui.location(), "/settings/telemetry-import")
+  assert.ok(document.querySelector("#import-from"))
+
+  // Switch to Import history, unmounting setup and clearing manual secrets.
+  await ui.click("flow.history")
+  assert.equal(ui.location(), "/settings/telemetry-import?view=history")
+  assert.equal(document.querySelector("#import-langfuse-secret"), null)
+
+  // Browser Back #1 -> fresh Step 1; Browser Back #2 -> job detail without Edit scope.
+  await ui.goBack()
+  assert.equal(ui.location(), "/settings/telemetry-import")
+  assert.ok(ui.button("flow.checkEnv"))
+  assert.equal(document.querySelector("#import-langfuse-secret"), null)
+
+  await ui.goBack()
+  assert.equal(
+    ui.location(),
+    `/settings/telemetry-import?job=${jobId}&view=history`
+  )
+  assert.equal(ui.button("flow.editScope"), undefined)
+  assert.equal(
+    document.querySelector("h1")?.textContent,
+    "telemetryImport.flow.detail"
+  )
+  assert.equal(document.querySelectorAll('[aria-current="step"]').length, 0)
+  assert.ok(ui.button("flow.new"))
+  assert.equal(document.querySelector("#import-langfuse-secret"), null)
+})
+
+test("leaving setup via Browser Back to Import history clears stale Step 3 confirmation on Forward", async (context) => {
+  const ui = await fixture({
+    blocked: true,
+    path: "/settings/telemetry-import?view=history",
+  })
+  context.after(ui.close)
+
+  await ui.click("flow.new")
+  await ui.click("flow.checkEnv")
+  await ui.click("connect.test")
+  await ui.click("flow.next")
+  await ui.select("import-agent", "Native Agent")
+  await ui.click("flow.days")
+  await ui.click("target.createCheck")
+  assert.ok(ui.button("flow.editScope"))
+
+  // Back #1 -> Step 2 (setup still mounted), Back #2 -> Import history (setup unmounts).
+  await ui.goBack()
+  assert.ok(document.querySelector("#import-from"))
+  await ui.goBack()
+  assert.equal(ui.location(), "/settings/telemetry-import?view=history")
+
+  // Forward twice -> job detail must NOT offer Edit scope.
+  await ui.goForward()
+  assert.ok(ui.button("flow.checkEnv"))
+  await ui.goForward()
+  assert.equal(
+    ui.location(),
+    `/settings/telemetry-import?job=${jobId}&view=history`
+  )
+  assert.equal(ui.button("flow.editScope"), undefined)
+  assert.equal(
+    document.querySelector("h1")?.textContent,
+    "telemetryImport.flow.detail"
+  )
+})
+
+test("retainDateTimeInputStep preserves active precision across leading-zero and empty edits and widens when needed", () => {
+  assert.equal(retainDateTimeInputStep("1", "2026-12-11T01:23:00"), "1")
+  assert.equal(retainDateTimeInputStep("1", "2026-12-11T01:23"), "1")
+  assert.equal(retainDateTimeInputStep("1", ""), "1")
+  assert.equal(retainDateTimeInputStep("1", "2026-12-11T01:23:15.345"), "0.001")
+
+  assert.equal(
+    retainDateTimeInputStep("0.001", "2026-12-11T01:23:15.000"),
+    "0.001"
+  )
+  assert.equal(retainDateTimeInputStep("0.001", "2026-12-11T01:23:15"), "0.001")
+  assert.equal(retainDateTimeInputStep("0.001", "2026-12-11T01:23"), "0.001")
+  assert.equal(retainDateTimeInputStep("0.001", ""), "0.001")
+
+  assert.equal(
+    retainDateTimeInputStep(undefined, "2026-12-11T01:23"),
+    undefined
+  )
+  assert.equal(retainDateTimeInputStep(undefined, "2026-12-11T01:23:05"), "1")
+  assert.equal(
+    retainDateTimeInputStep(undefined, "2026-12-11T01:23:15.056"),
+    "0.001"
+  )
+})
+
+test("step 2 retains datetime input precision across leading-zero edits and resets on presets", async (context) => {
+  const previousTZ = process.env.TZ
+  process.env.TZ = "UTC"
+  context.after(() => {
+    if (previousTZ === undefined) delete process.env.TZ
+    else process.env.TZ = previousTZ
+  })
+  const ui = await fixture({ cutoverTimestamp: "2026-12-11T01:23:15.345Z" })
+  context.after(ui.close)
+
+  await ui.click("flow.checkEnv")
+  await ui.click("connect.test")
+  await ui.click("flow.next")
+  await ui.select("import-agent", "Native Agent")
+  await ui.click("flow.cut")
+
+  const toInput = () => document.querySelector<HTMLInputElement>("#import-to")!
+  assert.equal(toInput().value, "2026-12-11T01:23:15.345")
+  assert.equal(toInput().getAttribute("step"), "0.001")
+
+  // Intermediate zero / incomplete values during editing must not drop step="0.001".
+  await ui.input("import-to", "2026-12-11T01:23:15")
+  assert.equal(toInput().getAttribute("step"), "0.001")
+  await ui.input("import-to", "")
+  assert.equal(toInput().getAttribute("step"), "0.001")
+  await ui.input("import-to", "2026-12-11T01:23:15.056")
+  assert.equal(toInput().getAttribute("step"), "0.001")
+
+  await ui.input("import-from", "2026-12-10T01:23")
+  await ui.click("target.createCheck")
+  const create = ui.requests.find(
+    ({ method, url }) => method === "POST" && url === base
+  )
+  assert.equal(create?.body?.window_to, "2026-12-11T01:23:15.056Z")
+
+  // Returning to Step 2 and choosing a preset resets precision back to minute-level.
+  await ui.click("flow.editScope")
+  await ui.click("flow.days")
+  assert.equal(toInput().getAttribute("step"), null)
+  assert.equal(
+    document
+      .querySelector<HTMLInputElement>("#import-from")
+      ?.getAttribute("step"),
+    null
+  )
+})
+
+test("Edit scope reopens Step 2 directly after Browser Back, Wizard Back to Step 1, and Browser Forward", async (context) => {
+  const ui = await fixture({ blocked: true })
+  context.after(ui.close)
+
+  // Reach Step 3 with a manual connection.
+  await ui.click("flow.checkEnv")
+  await ui.click("flow.manual")
+  await ui.input("import-langfuse-host", "https://history.example")
+  await ui.input("import-langfuse-public", "test-public")
+  await ui.input("import-langfuse-secret", "test-secret")
+  await ui.click("connect.test")
+  await ui.click("flow.next")
+  await ui.select("import-agent", "Native Agent")
+  await ui.click("flow.days")
+  const originalFrom =
+    document.querySelector<HTMLInputElement>("#import-from")?.value
+  const originalTo =
+    document.querySelector<HTMLInputElement>("#import-to")?.value
+  assert.ok(originalFrom && originalTo)
+
+  await ui.click("target.createCheck")
+  assert.equal(
+    ui.location(),
+    `/settings/telemetry-import?job=${jobId}&view=history`
+  )
+  assert.ok(ui.button("flow.editScope"))
+
+  // Browser Back -> Step 2, then Wizard Back -> Step 1.
+  await ui.goBack()
+  assert.equal(ui.location(), "/settings/telemetry-import")
+  assert.equal(
+    document.querySelector("#import-from")?.closest("[hidden]"),
+    null
+  )
+  await ui.click("flow.back")
+  assert.equal(
+    document.querySelector("#import-langfuse-host")?.closest("[hidden]"),
+    null
+  )
+  assert.notEqual(
+    document.querySelector("#import-from")?.closest("[hidden]"),
+    null
+  )
+  assert.match(
+    document.querySelector('[aria-current="step"]')?.textContent ?? "",
+    /telemetryImport\.flow\.connect/
+  )
+
+  // Browser Forward -> Step 3 without changing anything, then Edit scope -> Step 2 directly.
+  await ui.goForward()
+  assert.equal(
+    ui.location(),
+    `/settings/telemetry-import?job=${jobId}&view=history`
+  )
+  assert.ok(ui.button("flow.editScope"))
+
+  await ui.click("flow.editScope")
+  assert.equal(ui.location(), "/settings/telemetry-import")
+  assert.equal(
+    document.querySelector("#import-from")?.closest("[hidden]"),
+    null
+  )
+  assert.notEqual(
+    document.querySelector("#import-langfuse-host")?.closest("[hidden]"),
+    null
+  )
+  assert.match(
+    document.querySelector('[aria-current="step"]')?.textContent ?? "",
+    /telemetryImport\.flow\.scope/
+  )
+  assert.equal(
+    document.querySelector<HTMLInputElement>("#import-from")?.value,
+    originalFrom
+  )
+  assert.equal(
+    document.querySelector<HTMLInputElement>("#import-to")?.value,
+    originalTo
+  )
+})
+
+test("Edit scope stays on Step 1 when connection or rate was invalidated before Browser Forward", async (context) => {
+  const ui = await fixture({ blocked: true })
+  context.after(ui.close)
+
+  await ui.click("flow.checkEnv")
+  await ui.click("flow.manual")
+  await ui.input("import-langfuse-host", "https://history.example")
+  await ui.input("import-langfuse-public", "test-public")
+  await ui.input("import-langfuse-secret", "test-secret")
+  await ui.click("connect.test")
+  await ui.click("flow.next")
+  await ui.select("import-agent", "Native Agent")
+  await ui.click("flow.days")
+  const originalFrom =
+    document.querySelector<HTMLInputElement>("#import-from")?.value
+  await ui.click("target.createCheck")
+
+  // Invalidate Step 1 rate before returning to Step 3 via Browser Forward.
+  await ui.goBack()
+  await ui.click("flow.back")
+  await ui.input("import-langfuse-rate", "0")
+  assert.equal(ui.button("flow.next")?.disabled, true)
+
+  await ui.goForward()
+  assert.ok(ui.button("flow.editScope"))
+  await ui.click("flow.editScope")
+  assert.equal(ui.location(), "/settings/telemetry-import")
+  assert.equal(
+    document.querySelector("#import-langfuse-host")?.closest("[hidden]"),
+    null
+  )
+  assert.notEqual(
+    document.querySelector("#import-from")?.closest("[hidden]"),
+    null
+  )
+  assert.match(
+    document.querySelector('[aria-current="step"]')?.textContent ?? "",
+    /telemetryImport\.flow\.connect/
+  )
+  assert.equal(
+    document.querySelector("#import-langfuse-rate-error")?.textContent,
+    "telemetryImport.issues.invalid_rate_limit"
+  )
+
+  // Fixing the rate lets Edit scope reopen Step 2 directly with the range intact.
+  await ui.input("import-langfuse-rate", "2")
+  await ui.goBack()
+  assert.ok(ui.button("flow.editScope"))
+  await ui.click("flow.editScope")
+  assert.equal(
+    document.querySelector("#import-from")?.closest("[hidden]"),
+    null
+  )
+  assert.equal(
+    document.querySelector<HTMLInputElement>("#import-from")?.value,
+    originalFrom
+  )
+
+  // Invalidating the manual connection before returning to Step 3 keeps Edit scope on Step 1.
+  await ui.click("flow.back")
+  await ui.input("import-langfuse-secret", "changed-secret")
+  await ui.goBack()
+  assert.ok(ui.button("flow.editScope"))
+  await ui.click("flow.editScope")
+  assert.equal(
+    document.querySelector("#import-langfuse-host")?.closest("[hidden]"),
+    null
+  )
+  assert.equal(document.querySelector("#import-from"), null)
+  assert.match(
+    document.querySelector('[aria-current="step"]')?.textContent ?? "",
+    /telemetryImport\.flow\.connect/
+  )
 })
