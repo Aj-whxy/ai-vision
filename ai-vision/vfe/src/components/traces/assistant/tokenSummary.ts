@@ -36,6 +36,37 @@ export type UsageDisplayResult =
   | "verified_withheld"
   | "verified_unavailable"
 
+export type VerifiedValueParts = {
+  before: string
+  value: string
+  after: string
+}
+
+const VALUE_MARKER = "\uE000AVA_VALUE\uE001"
+
+function translateWithValue(
+  t: Translate,
+  key: string,
+  values: Record<string, unknown>,
+  formattedValue: string
+): { text: string; valueParts?: VerifiedValueParts } {
+  const text = t(key, { ...values, value: formattedValue })
+  if (!formattedValue || formattedValue.includes("\n")) return { text }
+  const marked = t(key, { ...values, value: VALUE_MARKER })
+  const start = marked.indexOf(VALUE_MARKER)
+  if (
+    start === -1 ||
+    marked.includes("\n") ||
+    marked.indexOf(VALUE_MARKER, start + VALUE_MARKER.length) !== -1
+  ) {
+    return { text }
+  }
+  const before = marked.slice(0, start)
+  const after = marked.slice(start + VALUE_MARKER.length)
+  if (before + formattedValue + after !== text) return { text }
+  return { text, valueParts: { before, value: formattedValue, after } }
+}
+
 // Bind the response to the submitted population. Only the server decides
 // whether the reporting calls can be summed without double counting.
 export function usageAnswer(
@@ -45,7 +76,12 @@ export function usageAnswer(
   stats: Analysis,
   t: Translate
 ):
-  | { text: string; refs: number[]; displayResult: UsageDisplayResult }
+  | {
+      text: string
+      refs: number[]
+      displayResult: UsageDisplayResult
+      valueParts?: VerifiedValueParts
+    }
   | undefined {
   const parsed = summary.safeParse(value)
   if (!parsed.success) return
@@ -65,17 +101,24 @@ export function usageAnswer(
       }
     }
     if (!row || data.tokens !== row.tokens) return
+    if (data.tokens === null) {
+      return {
+        text: t("traceAssistant.tokenSummary.noReport", { ref }),
+        refs: [ref],
+        displayResult: "verified_unavailable",
+      }
+    }
+    const lead = translateWithValue(
+      t,
+      "traceAssistant.tokenSummary.call",
+      { ref },
+      tokens(data.tokens)
+    )
     return {
-      text:
-        data.tokens === null
-          ? t("traceAssistant.tokenSummary.noReport", { ref })
-          : t("traceAssistant.tokenSummary.call", {
-              ref,
-              value: tokens(data.tokens),
-            }),
+      text: lead.text,
       refs: [ref],
-      displayResult:
-        data.tokens === null ? "verified_unavailable" : "verified_answer",
+      displayResult: "verified_answer",
+      ...(lead.valueParts && { valueParts: lead.valueParts }),
     }
   }
   if (requested.size || data.total_rows !== stats.total) return
@@ -105,10 +148,17 @@ export function usageAnswer(
     (status === "unreported") !== (data.reported_model_calls === 0)
   )
     return
-  const lines = [
+  const lead =
     subtotal === null
-      ? t("traceAssistant.tokenSummary." + status)
-      : t("traceAssistant.tokenSummary.subtotal", { value: tokens(subtotal) }),
+      ? { text: t("traceAssistant.tokenSummary." + status) }
+      : translateWithValue(
+          t,
+          "traceAssistant.tokenSummary.subtotal",
+          {},
+          tokens(subtotal)
+        )
+  const lines = [
+    lead.text,
     t("traceAssistant.tokenSummary.models", {
       reported: data.reported_model_calls,
       total: data.model_calls,
@@ -155,5 +205,10 @@ export function usageAnswer(
       : status === "overlap" || status === "missing_parent"
         ? "verified_withheld"
         : "verified_unavailable"
-  return { text: lines.join("\n"), refs, displayResult }
+  return {
+    text: lines.join("\n"),
+    refs,
+    displayResult,
+    ...(lead.valueParts && { valueParts: lead.valueParts }),
+  }
 }

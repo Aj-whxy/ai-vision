@@ -1851,3 +1851,349 @@ test("an exposed card padding edge does not confirm an unseen subtotal until the
   ).toContainText("Verified despite negative verdict: 1")
   expect(fixture.unexpected).toEqual([])
 })
+
+test("a wrapped numeric subtotal on a narrow screen stays unconfirmed while only the label is visible, and confirms once when the digits enter view", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 960 })
+  await prepare(page)
+  const fixture = await mcpPage(page, {
+    traceDetail: true,
+    navigate: false,
+    spacePermissions: [
+      "telemetry.trace.read",
+      "model_connection.read",
+      "diagnosis.execute",
+    ],
+  })
+  // Use the five-span trace with a single model call reporting 123456 tokens so the
+  // English subtotal wraps onto two visual lines at 320px width.
+  await page.route(
+    /\/api\/v1\/spaces\/space-a\/signoz\/trace\/labs-trace\/detail(?:\?|$)/,
+    (route) =>
+      route.fulfill({
+        json: {
+          code: 0,
+          data: {
+            ...trace,
+            spans: trace.spans.map((span) =>
+              span.span_id === "model"
+                ? {
+                    ...span,
+                    attributes: {
+                      ...span.attributes,
+                      "gen_ai.usage.input_tokens": 100000,
+                      "gen_ai.usage.output_tokens": 23456,
+                      "gen_ai.usage.total_tokens": 123456,
+                    },
+                  }
+                : span
+            ),
+          },
+        },
+      })
+  )
+
+  const { reports, recordServerTurn } = await projectApi(page)
+  const model = {
+    uuid: "connection-a",
+    space_uuid: "space-a",
+    name: "Trace review",
+    endpoint: "https://example.invalid/v1",
+    model_name: "review-model",
+    api_key_configured: true,
+    status: "available",
+  }
+  await page.route("**/spaces/space-a/diagnose/model-connections", (route) =>
+    route.fulfill({ json: { code: 0, data: { items: [model], total: 1 } } })
+  )
+
+  let releaseAsk: (() => void) | undefined
+  let askHold: Promise<void> = Promise.resolve()
+  let latestModelTraceId = ""
+  await page.route("**/spaces/space-a/trace-assistant/ask", async (route) => {
+    const req = route.request()
+    const payload = req.postDataJSON() as {
+      total_rows: number
+      rows: Array<{ ref: number; call_type?: string; tokens: number | null }>
+      summary: { tokens_count: number }
+    }
+    const traceId = req.headers()["x-ava-trace-id"]
+    const sessionId = req.headers()["x-ava-session-id"]
+    const turn = Number(req.headers()["x-ava-turn"] || "6")
+    latestModelTraceId = traceId
+    const modelRows = payload.rows.filter((r) => r.call_type === "model")
+    const reportedModels = modelRows.filter((r) => r.tokens !== null)
+    const unknownTypes = payload.rows.filter(
+      (r) => !r.call_type || r.call_type === "unknown"
+    ).length
+    recordServerTurn({
+      trace_id: traceId,
+      session_id: sessionId,
+      turn,
+      created_at: new Date().toISOString(),
+      mode: "model",
+      scope: "spans",
+      topic: "tokens",
+      state: "answered",
+      server_state: "answered",
+      server_summary: "available",
+      display_result: null,
+      verified_answer: false,
+      total_rows: payload.total_rows,
+      sample_rows: payload.rows.length,
+      citation_count: 1,
+      elapsed_ms: 40,
+      attached: false,
+      version: "ava-v1",
+      source: "signoz",
+      spans: [
+        {
+          span_id: "0000000000000001",
+          parent_span_id: null,
+          name: "assistant.turn",
+          origin: "server",
+          offset_ms: 0,
+          duration_ms: 40,
+          state: "ok",
+        },
+      ],
+    })
+    await askHold
+    return route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          supported: true,
+          answer: "Model call [3] reported 123456 tokens.",
+          token_summary: {
+            scope: "loaded",
+            total_rows: payload.total_rows,
+            measured_rows: payload.summary.tokens_count,
+            model_calls: modelRows.length,
+            reported_model_calls: reportedModels.length,
+            missing_model_calls: modelRows.length - reportedModels.length,
+            unknown_call_types: unknownTypes,
+            reported_model_tokens: 123456,
+            subtotal_status: "available",
+          },
+        },
+      },
+    })
+  })
+
+  async function returnWithOnlyLabelVisible() {
+    latestModelTraceId = ""
+    await page.goto(businessUrl)
+    const drawer = page.getByTestId("native-trace-detail")
+    await drawer.getByTestId("trace-assistant-open").click()
+    const assistant = drawer.getByTestId("trace-assistant")
+    const composer = assistant.locator("textarea")
+
+    await assistant.getByTestId("ask-errors").click()
+    await expect(assistant.getByTestId("assistant-view-trace")).toHaveCount(1)
+    for (let i = 2; i <= 5; i++) {
+      await composer.fill("Which ones reported errors?")
+      await composer.press("Enter")
+      await expect(assistant.getByTestId("assistant-view-trace")).toHaveCount(i)
+    }
+
+    const connection = assistant.getByTestId("trace-assistant-model")
+    await connection.selectOption(model.uuid)
+    askHold = new Promise<void>((resolve) => {
+      releaseAsk = resolve
+    })
+    await composer.fill("How many tokens did this trace actually consume?")
+    await composer.press("Enter")
+    await expect.poll(() => latestModelTraceId).not.toBe("")
+
+    // Open the fifth local turn's execution details while pending, then wait for reply.
+    await assistant.getByTestId("assistant-view-trace").last().click()
+    await expect(assistant.getByTestId("assistant-trace-detail")).toBeVisible()
+    releaseAsk?.()
+    await expect(assistant.getByTestId("question-history-open")).toBeEnabled()
+
+    // Return to chat and position scroll so only "Recorded model subtotal ·" is visible
+    // above the composer while all six digits ("123456") remain strictly below the fold.
+    await assistant.getByTestId("question-history-open").click()
+    const subtotal = assistant.getByTestId("recorded-tokens")
+    const valueEl = assistant.getByTestId("recorded-tokens-value")
+    await expect(subtotal).toBeAttached()
+    await expect(valueEl).toBeAttached()
+    const scroller = assistant.locator('[role="log"]').locator("../..")
+    const geometry = await subtotal.evaluate((card) => {
+      const pane = card.closest('[role="log"]')?.parentElement?.parentElement
+      if (!pane) throw new Error("missing chat scroll pane")
+      const findRange = (needle: string) => {
+        const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT)
+        let node: Node | null = walker.nextNode()
+        while (node) {
+          const text = node.textContent ?? ""
+          const idx = text.indexOf(needle)
+          if (idx !== -1) {
+            const range = document.createRange()
+            range.setStart(node, idx)
+            range.setEnd(node, idx + needle.length)
+            return range
+          }
+          node = walker.nextNode()
+        }
+        return null
+      }
+      const labelRange = findRange("Recorded model subtotal")
+      const digitsRange = findRange("123456")
+      const leadEl = card.firstElementChild
+      if (!labelRange || !digitsRange || !leadEl) {
+        return {
+          labelFound: Boolean(labelRange),
+          digitsFound: Boolean(digitsRange),
+          wrapped: false,
+          initialDigitsTop: 0,
+          paneTop: 0,
+          paneBottom: 0,
+          labelTop: 0,
+          labelBottom: 0,
+          digitsTop: 0,
+          leadVisibleRatio: 0,
+        }
+      }
+      const paneRect = pane.getBoundingClientRect()
+      const initialLabelRect = labelRange.getBoundingClientRect()
+      const initialDigitsRect = digitsRange.getBoundingClientRect()
+      const initialDigitsTop = initialDigitsRect.top
+      const wrapped = initialDigitsRect.top >= initialLabelRect.bottom - 1
+      if (wrapped) {
+        const delta = Math.max(
+          0,
+          Math.floor(initialDigitsRect.top - paneRect.bottom - 0.01)
+        )
+        pane.scrollTop += delta
+      }
+      const nextPaneRect = pane.getBoundingClientRect()
+      const nextLabelRect = labelRange.getBoundingClientRect()
+      const nextDigitsRect = digitsRange.getBoundingClientRect()
+      const nextLeadRect = leadEl.getBoundingClientRect()
+      const leadVisibleHeight =
+        Math.min(nextLeadRect.bottom, nextPaneRect.bottom) -
+        Math.max(nextLeadRect.top, nextPaneRect.top)
+      const leadVisibleRatio =
+        nextLeadRect.height > 0 ? leadVisibleHeight / nextLeadRect.height : 0
+      return {
+        labelFound: true,
+        digitsFound: true,
+        wrapped,
+        initialDigitsTop,
+        paneTop: nextPaneRect.top,
+        paneBottom: nextPaneRect.bottom,
+        labelTop: nextLabelRect.top,
+        labelBottom: nextLabelRect.bottom,
+        digitsTop: nextDigitsRect.top,
+        leadVisibleRatio,
+      }
+    })
+    expect(geometry.labelFound).toBe(true)
+    expect(geometry.digitsFound).toBe(true)
+    expect(geometry.wrapped).toBe(true)
+    expect(geometry.initialDigitsTop).toBeGreaterThanOrEqual(
+      geometry.paneBottom
+    )
+    expect(geometry.labelTop).toBeGreaterThanOrEqual(geometry.paneTop)
+    expect(geometry.labelBottom).toBeLessThanOrEqual(geometry.paneBottom)
+    expect(geometry.digitsTop).toBeGreaterThanOrEqual(geometry.paneBottom)
+    expect(geometry.digitsTop - geometry.paneBottom).toBeLessThan(1.5)
+    expect(geometry.leadVisibleRatio).toBeGreaterThanOrEqual(0.5)
+    return {
+      assistant,
+      scroller,
+      subtotal,
+      valueEl,
+      modelTraceId: latestModelTraceId,
+    }
+  }
+
+  // Path 1: Only the wrapped label shows -> 0 confirmations before and after reload;
+  // model verdict stays supported while display stays unconfirmed.
+  const labelOnly = await returnWithOnlyLabelVisible()
+  const countLabelOnly = () =>
+    reports.filter((r) => r.trace_id === labelOnly.modelTraceId).length
+  await page.waitForTimeout(200)
+  expect(countLabelOnly()).toBe(0)
+
+  await page.reload()
+  await openHistory(page)
+  const afterReload = page.getByTestId("trace-assistant")
+  await afterReload.getByTestId("assistant-history-traces").click()
+  const unconfirmedRow = afterReload.locator(
+    `[data-trace-id="${labelOnly.modelTraceId}"]`
+  )
+  await expect(unconfirmedRow).toHaveAttribute(
+    "data-display-result",
+    "browser_unconfirmed"
+  )
+  await unconfirmedRow.click()
+  const unconfirmedDetail = afterReload.getByTestId("assistant-trace-detail")
+  await expect(unconfirmedDetail).toContainText(
+    uiText("en-US", "assistantTraces.displayDetail.browser_unconfirmed")
+  )
+  await expect(unconfirmedDetail).not.toContainText(
+    uiText("en-US", "assistantTraces.displayDetail.verified_answer")
+  )
+  await expect(unconfirmedDetail).toContainText(
+    uiText("en-US", "assistantTraces.verdictValue.answered")
+  )
+  expect(countLabelOnly()).toBe(0)
+
+  // Path 2: 0 while only the label shows -> 1 once "123456" scrolls into view ->
+  // still 1 after scrolling away and back repeatedly, and Verified answer persists across reload.
+  const revealed = await returnWithOnlyLabelVisible()
+  const countRevealed = () =>
+    reports.filter((r) => r.trace_id === revealed.modelTraceId).length
+  await page.waitForTimeout(200)
+  expect(countRevealed()).toBe(0)
+
+  await revealed.valueEl.scrollIntoViewIfNeeded()
+  await expect.poll(countRevealed).toBe(1)
+  expect(
+    reports.find((r) => r.trace_id === revealed.modelTraceId)
+  ).toMatchObject({
+    mode: "model",
+    state: "answered",
+    display_result: "verified_answer",
+  })
+
+  for (let i = 0; i < 2; i++) {
+    await revealed.scroller.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await page.waitForTimeout(50)
+    await revealed.valueEl.scrollIntoViewIfNeeded()
+    await page.waitForTimeout(50)
+  }
+  expect(countRevealed()).toBe(1)
+
+  await page.reload()
+  await openHistory(page)
+  const verifiedAfterReload = page.getByTestId("trace-assistant")
+  await verifiedAfterReload.getByTestId("assistant-history-traces").click()
+  const verifiedRow = verifiedAfterReload.locator(
+    `[data-trace-id="${revealed.modelTraceId}"]`
+  )
+  await expect(verifiedRow).toHaveAttribute(
+    "data-display-result",
+    "verified_answer"
+  )
+  await verifiedRow.click()
+  const verifiedDetail = verifiedAfterReload.getByTestId(
+    "assistant-trace-detail"
+  )
+  await expect(verifiedDetail).toContainText(
+    uiText("en-US", "assistantTraces.displayDetail.verified_answer")
+  )
+  await expect(verifiedDetail).toContainText(
+    uiText("en-US", "assistantTraces.verdictValue.answered")
+  )
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth)
+  ).toBeLessThanOrEqual(320)
+  expect(fixture.unexpected).toEqual([])
+})

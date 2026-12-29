@@ -9,7 +9,11 @@ import {
 } from "./analysis"
 import type { Breakdown } from "./insights"
 import type { EvidenceRow } from "./evidence"
-import { usageAnswer, type UsageDisplayResult } from "./tokenSummary"
+import {
+  usageAnswer,
+  type UsageDisplayResult,
+  type VerifiedValueParts,
+} from "./tokenSummary"
 
 export type Excerpts = Partial<Record<"input" | "output", string>>
 
@@ -30,6 +34,7 @@ export type Answer = {
   supported?: boolean
   verifiedUsage?: boolean
   displayResult?: UsageDisplayResult
+  verifiedValueParts?: VerifiedValueParts
 }
 
 export async function askModel({
@@ -119,7 +124,11 @@ export async function askModel({
     model: connection.modelName,
     connection: connection.uuid,
     refs: usage?.refs ?? [...new Set(cited.filter((ref) => valid.has(ref)))],
-    ...(usage && { verifiedUsage: true, displayResult: usage.displayResult }),
+    ...(usage && {
+      verifiedUsage: true,
+      displayResult: usage.displayResult,
+      ...(usage.valueParts && { verifiedValueParts: usage.valueParts }),
+    }),
     sampled: sample.length,
     supported,
   }

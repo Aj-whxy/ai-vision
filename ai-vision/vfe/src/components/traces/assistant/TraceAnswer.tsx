@@ -41,6 +41,16 @@ export function TraceAnswer({
   const leadLine =
     firstNewline > 0 ? answer.text.slice(0, firstNewline) : answer.text
   const restLines = firstNewline > 0 ? answer.text.slice(firstNewline + 1) : ""
+  const verifiedValue =
+    verifiedUsage &&
+    answer.verifiedValueParts &&
+    answer.verifiedValueParts.before +
+      answer.verifiedValueParts.value +
+      answer.verifiedValueParts.after ===
+      leadLine
+      ? answer.verifiedValueParts
+      : undefined
+  const hasVerifiedValue = Boolean(verifiedValue)
   const confirmTargetRef = useRef<HTMLSpanElement>(null)
   useEffect(() => {
     const confirm = answer.receipt?.confirmDisplay
@@ -66,7 +76,7 @@ export function TraceAnswer({
               entry.intersectionRatio < minRatio
             )
               return false
-            const { top, bottom, left, right, height } =
+            const { top, bottom, left, right, height, width } =
               entry.boundingClientRect
             const winVisibleHeight =
               Math.min(bottom, window.innerHeight) - Math.max(top, 0)
@@ -75,7 +85,9 @@ export function TraceAnswer({
             return (
               winVisibleWidth > 0 &&
               winVisibleHeight > 0 &&
-              (minRatio === 0 || winVisibleHeight >= height * minRatio) &&
+              (minRatio === 0 ||
+                (winVisibleHeight >= height * minRatio &&
+                  winVisibleWidth >= width * minRatio)) &&
               hasVisibleBox()
             )
           })
@@ -90,7 +102,7 @@ export function TraceAnswer({
       return () => observer.disconnect()
     }
     if (hasVisibleBox()) confirm()
-  }, [visible, viewport, answer.receipt, verifiedUsage])
+  }, [visible, viewport, answer.receipt, verifiedUsage, hasVerifiedValue])
   // Do not enlarge journal entries or model context when browsing more calls.
   const [expanded, setExpanded] = useState<{ answer: Answer; refs: number[] }>()
   const refs = expanded?.answer === answer ? expanded.refs : answer.refs
@@ -172,12 +184,26 @@ export function TraceAnswer({
           data-testid="recorded-tokens"
           className="rounded-lg border bg-muted/40 px-3 py-2.5 leading-relaxed whitespace-pre-wrap tabular-nums"
         >
-          <span
-            ref={confirmTargetRef}
-            className="inline-block align-top font-semibold"
-          >
-            {leadLine}
-          </span>
+          {verifiedValue ? (
+            <span className="font-semibold">
+              {verifiedValue.before}
+              <span
+                ref={confirmTargetRef}
+                data-testid="recorded-tokens-value"
+                className="inline-block max-w-full"
+              >
+                {verifiedValue.value}
+              </span>
+              {verifiedValue.after}
+            </span>
+          ) : (
+            <span
+              ref={confirmTargetRef}
+              className="inline-block align-top font-semibold"
+            >
+              {leadLine}
+            </span>
+          )}
           {restLines ? `\n${restLines}` : null}
         </p>
       ) : (
