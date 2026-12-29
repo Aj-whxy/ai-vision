@@ -2,6 +2,9 @@ import { api, throwOnApiError } from "@/lib/api"
 import type { TraceSource } from "@/agents/traces/sourceSelection"
 import type { Scope, Topic } from "./analysis"
 import type { RunState } from "./runs"
+import type { UsageDisplayResult } from "./tokenSummary"
+
+export type DisplayResult = RunState | UsageDisplayResult
 
 type Operation =
   | "ava.analyze"
@@ -85,7 +88,11 @@ function startTrace(
     offset = end
   }
 
-  function finish(state: RunState, citations = 0): TraceReceipt {
+  function finish(
+    state: RunState,
+    citations = 0,
+    displayResult?: DisplayResult
+  ): TraceReceipt {
     if (receipt) return receipt
     signal.removeEventListener("abort", stop)
     endStep(state === "failed" || state === "stopped" ? state : "ok")
@@ -100,6 +107,7 @@ function startTrace(
       mode,
       topic,
       state,
+      display_result: displayResult ?? state,
       total_rows: totalRows,
       sample_rows: sample,
       citation_count: citations,

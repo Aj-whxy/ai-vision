@@ -2,6 +2,8 @@ import { expect, test, type Page } from "@playwright/test"
 import type {
   AssistantSpan,
   AssistantTrace,
+  ModelVerdict,
+  ServerSummary,
 } from "../../src/components/traces/assistant/observability/api"
 import { mcpPage, prepare, trace, uiText } from "./traceLabs.fixtures"
 
@@ -18,21 +20,39 @@ async function openHistory(page: Page) {
 
 type Report = Omit<
   AssistantTrace,
-  "created_at" | "version" | "spans" | "server_state"
+  | "created_at"
+  | "version"
+  | "spans"
+  | "server_state"
+  | "server_summary"
+  | "display_result"
+  | "verified_answer"
 > & {
+  display_result?: AssistantTrace["display_result"]
   steps: Pick<AssistantSpan, "name" | "offset_ms" | "duration_ms" | "state">[]
+}
+
+type ServerTurnMeta = {
+  server_state: ModelVerdict
+  server_summary: ServerSummary | null
 }
 
 // The browser runs AVA. The test server holds its reports across page loads.
 // The two nested server spans are fixtures for the timeline only.
-function storedTrace({ steps, ...report }: Report): AssistantTrace {
+function storedTrace(
+  { steps, ...report }: Report,
+  server?: ServerTurnMeta
+): AssistantTrace {
   const root = "0000000000000001"
   const spans: AssistantSpan[] = [
     {
       span_id: root,
       parent_span_id: null,
       name: "assistant.turn",
-      state: "ok",
+      state:
+        report.state === "failed" || report.state === "stopped"
+          ? report.state
+          : "ok",
       origin: "browser",
       offset_ms: 0,
       duration_ms: report.elapsed_ms,
@@ -71,18 +91,55 @@ function storedTrace({ steps, ...report }: Report): AssistantTrace {
       )
     }
   }
+  const serverState =
+    report.mode === "model" ? (server?.server_state ?? "answered") : null
+  const serverSummary =
+    report.mode === "model" ? (server?.server_summary ?? "none") : null
+  const displayResult = report.display_result ?? null
+  const terminal = report.state === "failed" || report.state === "stopped"
+  const verifiedAnswer =
+    !terminal &&
+    report.mode === "model" &&
+    displayResult === "verified_answer" &&
+    serverSummary === "available" &&
+    (serverState === "answered" || serverState === "insufficient")
+  const isVerifiedClaim =
+    displayResult === "verified_answer" ||
+    displayResult === "verified_withheld" ||
+    displayResult === "verified_unavailable"
+  const effectiveState = terminal
+    ? report.state
+    : report.mode !== "model"
+      ? report.state
+      : serverState === "failed"
+        ? "failed"
+        : isVerifiedClaim
+          ? verifiedAnswer
+            ? "answered"
+            : "insufficient"
+          : (serverState ?? report.state)
   return {
     ...report,
+    state: effectiveState,
     spans,
     created_at: new Date().toISOString(),
     version: "ava-v1",
-    server_state: report.mode === "model" ? "answered" : null,
+    server_state: serverState,
+    server_summary: serverSummary,
+    display_result: displayResult,
+    verified_answer: verifiedAnswer,
   }
 }
 
-async function projectApi(page: Page) {
+async function projectApi(
+  page: Page,
+  options?: {
+    initialRecords?: AssistantTrace[]
+    serverMeta?: Map<string, ServerTurnMeta>
+  }
+) {
   const reports: Report[] = []
-  const records: AssistantTrace[] = []
+  const records: AssistantTrace[] = [...(options?.initialRecords ?? [])]
   const reads: URL[] = []
   await page.route(new RegExp(project + "(?:[/?]|$)"), (route) => {
     const request = route.request()
@@ -93,7 +150,9 @@ async function projectApi(page: Page) {
     if (request.method() === "POST" && url.pathname === project) {
       const report: Report = request.postDataJSON()
       reports.push(report)
-      records.unshift(storedTrace(report))
+      records.unshift(
+        storedTrace(report, options?.serverMeta?.get(report.trace_id))
+      )
       return ok({ trace_id: report.trace_id })
     }
     expect(request.method()).toBe("GET")
@@ -110,6 +169,7 @@ async function projectApi(page: Page) {
     const items = records.filter((r) => {
       const filters = {
         state: r.state,
+        verdict: r.server_state ?? "",
         mode: r.mode,
         session_id: r.session_id,
       }
@@ -123,7 +183,38 @@ async function projectApi(page: Page) {
       failed: 0,
       stopped: 0,
     }
-    for (const r of items) summary[r.state]++
+    const verdicts = {
+      answered: 0,
+      insufficient: 0,
+      failed: 0,
+      verified_answers: 0,
+      verified_with_negative_verdict: 0,
+      withheld: 0,
+      unavailable: 0,
+    }
+    for (const r of items) {
+      summary[r.state]++
+      if (r.server_state) verdicts[r.server_state]++
+      if (r.verified_answer) {
+        verdicts.verified_answers++
+        if (r.server_state === "insufficient")
+          verdicts.verified_with_negative_verdict++
+      }
+      if (
+        r.state !== "failed" &&
+        r.state !== "stopped" &&
+        r.display_result === "verified_withheld" &&
+        r.server_summary === "withheld"
+      )
+        verdicts.withheld++
+      if (
+        r.state !== "failed" &&
+        r.state !== "stopped" &&
+        r.display_result === "verified_unavailable" &&
+        r.server_summary === "unavailable"
+      )
+        verdicts.unavailable++
+    }
     return ok({
       project: "ava",
       space_wide: false,
@@ -131,6 +222,7 @@ async function projectApi(page: Page) {
       total: items.length,
       items,
       summary,
+      verdicts,
     })
   })
   return { reports, reads }
@@ -380,5 +472,578 @@ test("removing trace access hides execution history and stops automatic monitori
   await expect(page.getByTestId("assistant-view-trace")).toHaveCount(0)
   expect(reads).toEqual([])
   expect(reports).toEqual([])
+  expect(fixture.unexpected).toEqual([])
+})
+
+test("negative model verdicts stay distinct from verified 15-token, zero-token, withheld overlap and unsupported turns", async ({
+  page,
+}) => {
+  await prepare(page)
+  const fixture = await mcpPage(page, {
+    traceDetail: true,
+    navigate: false,
+    spacePermissions: [
+      "telemetry.trace.read",
+      "model_connection.read",
+      "diagnosis.execute",
+    ],
+  })
+  // Add a 0-token model span (ref [6]) alongside the existing 15-token model span (ref [3])
+  // so one trace exercises 15-token subtotal, explicit 0-token call, withheld overlap, and unsupported.
+  await page.route(
+    /\/api\/v1\/spaces\/space-a\/signoz\/trace\/labs-trace\/detail(?:\?|$)/,
+    (route) => {
+      const zeroModelSpan = {
+        trace_id: "labs-trace",
+        span_id: "zero-model",
+        parent_span_id: "root",
+        name: "zero-token-model",
+        start_time_unix_nano: new Date(
+          Date.UTC(2026, 9, 16) + 2700
+        ).toISOString(),
+        end_time_unix_nano: new Date(
+          Date.UTC(2026, 9, 16) + 2800
+        ).toISOString(),
+        attributes: {
+          "gen_ai.span.kind": "LLM",
+          "gen_ai.request.model": "gpt-6-sol",
+          "gen_ai.usage.total_tokens": 0,
+        },
+        status: { code: "OK", message: "" },
+      }
+      return route.fulfill({
+        json: {
+          code: 0,
+          data: { ...trace, spans: [...trace.spans, zeroModelSpan] },
+        },
+      })
+    }
+  )
+
+  const serverMeta = new Map<string, ServerTurnMeta>()
+  const { reports } = await projectApi(page, { serverMeta })
+  const model = {
+    uuid: "connection-a",
+    space_uuid: "space-a",
+    name: "Trace review",
+    endpoint: "https://example.invalid/v1",
+    model_name: "review-model",
+    api_key_configured: true,
+    status: "available",
+  }
+  await page.route("**/spaces/space-a/diagnose/model-connections", (route) =>
+    route.fulfill({ json: { code: 0, data: { items: [model], total: 1 } } })
+  )
+
+  let scenario: "subtotal15" | "zeroCall" | "withheldOverlap" | "unsupported" =
+    "subtotal15"
+  await page.route("**/spaces/space-a/trace-assistant/ask", (route) => {
+    const req = route.request()
+    const payload = req.postDataJSON() as {
+      total_rows: number
+      rows: Array<{ ref: number; call_type?: string; tokens: number | null }>
+      summary: { tokens_count: number }
+    }
+    const traceId = req.headers()["x-ava-trace-id"]
+    const modelRows = payload.rows.filter((r) => r.call_type === "model")
+    const reportedModels = modelRows.filter((r) => r.tokens !== null)
+    const unknownTypes = payload.rows.filter(
+      (r) => !r.call_type || r.call_type === "unknown"
+    ).length
+    if (scenario === "subtotal15") {
+      serverMeta.set(traceId, {
+        server_state: "insufficient",
+        server_summary: "available",
+      })
+      return route.fulfill({
+        json: {
+          code: 0,
+          data: {
+            supported: false,
+            answer: "Not enough evidence to confirm total tokens.",
+            token_summary: {
+              scope: "loaded",
+              total_rows: payload.total_rows,
+              measured_rows: payload.summary.tokens_count,
+              model_calls: modelRows.length,
+              reported_model_calls: reportedModels.length,
+              missing_model_calls: modelRows.length - reportedModels.length,
+              unknown_call_types: unknownTypes,
+              reported_model_tokens: 15,
+              subtotal_status: "available",
+            },
+          },
+        },
+      })
+    }
+    if (scenario === "zeroCall") {
+      const zeroRow = payload.rows.find((r) => r.tokens === 0)!
+      serverMeta.set(traceId, {
+        server_state: "insufficient",
+        server_summary: "available",
+      })
+      return route.fulfill({
+        json: {
+          code: 0,
+          data: {
+            supported: false,
+            answer: "Cannot confirm usage for that call.",
+            token_summary: {
+              scope: "call",
+              ref: zeroRow.ref,
+              tokens: 0,
+            },
+          },
+        },
+      })
+    }
+    if (scenario === "withheldOverlap") {
+      serverMeta.set(traceId, {
+        server_state: "insufficient",
+        server_summary: "withheld",
+      })
+      return route.fulfill({
+        json: {
+          code: 0,
+          data: {
+            supported: false,
+            answer: "Nested calls overlap.",
+            token_summary: {
+              scope: "loaded",
+              total_rows: payload.total_rows,
+              measured_rows: payload.summary.tokens_count,
+              model_calls: modelRows.length,
+              reported_model_calls: reportedModels.length,
+              missing_model_calls: modelRows.length - reportedModels.length,
+              unknown_call_types: unknownTypes,
+              reported_model_tokens: null,
+              subtotal_status: "overlap",
+            },
+          },
+        },
+      })
+    }
+    serverMeta.set(traceId, {
+      server_state: "insufficient",
+      server_summary: "none",
+    })
+    return route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          supported: false,
+          answer: "The trace does not contain the downstream root cause.",
+        },
+      },
+    })
+  })
+
+  await page.goto(businessUrl)
+  const drawer = page.getByTestId("native-trace-detail")
+  await drawer.getByTestId("trace-assistant-open").click()
+  const assistant = drawer.getByTestId("trace-assistant")
+  const connection = assistant.getByTestId("trace-assistant-model")
+  await connection.selectOption(model.uuid)
+  const composer = assistant.locator("textarea")
+
+  async function askFresh(question: string) {
+    const clearBtn = assistant.getByRole("button", {
+      name: uiText("en-US", "traceAssistant.clear"),
+    })
+    if (await clearBtn.isVisible()) await clearBtn.click()
+    await composer.fill(question)
+    await composer.press("Enter")
+  }
+
+  // 1. Negative model verdict + displayed 15-token subtotal.
+  scenario = "subtotal15"
+  await askFresh("How many tokens were recorded in total?")
+  await expect(assistant).toContainText("15 tokens")
+
+  // 2. Negative model verdict + displayed explicit 0 tokens.
+  scenario = "zeroCall"
+  await askFresh("How many tokens did call [6] report?")
+  await expect(assistant).toContainText("0 tokens")
+
+  // 3. Negative model verdict + withheld sum due to overlapping usage.
+  scenario = "withheldOverlap"
+  await askFresh("How many tokens were recorded in total?")
+  await expect(assistant).toContainText(
+    uiText("en-US", "traceAssistant.tokenSummary.overlap")
+  )
+
+  // 4. Genuinely unsupported question.
+  scenario = "unsupported"
+  await askFresh("Explain the downstream root cause")
+  await expect(assistant).toContainText(
+    "The trace does not contain the downstream root cause."
+  )
+
+  await expect.poll(() => reports.length).toBe(4)
+  const [r15, rZero, rWithheld, rUnsupported] = reports
+  expect(r15).toMatchObject({
+    mode: "model",
+    state: "insufficient",
+    display_result: "verified_answer",
+  })
+  expect(rZero).toMatchObject({
+    mode: "model",
+    state: "insufficient",
+    display_result: "verified_answer",
+  })
+  expect(rWithheld).toMatchObject({
+    mode: "model",
+    state: "insufficient",
+    display_result: "verified_withheld",
+  })
+  expect(rUnsupported).toMatchObject({
+    mode: "model",
+    state: "insufficient",
+    display_result: "insufficient",
+  })
+  // Privacy: no raw questions, answers, token values, or model names in browser telemetry.
+  expect(JSON.stringify(reports)).not.toMatch(
+    /downstream root cause|Not enough evidence|15 tokens|review-model|gpt-6-sol/
+  )
+
+  // QuestionHistory stays unchanged (all 4 runs keep their original QuestionRun state).
+  await drawer.getByTestId("question-history-open").click()
+  await expect(assistant.getByTestId("question-run")).toHaveCount(4)
+
+  // Switch to Execution traces and verify counts, labels, and separate filters.
+  await assistant.getByTestId("assistant-history-traces").click()
+  const rows = assistant.getByTestId("assistant-trace-row")
+  await expect(rows).toHaveCount(4)
+
+  const counts = assistant.getByTestId("assistant-trace-counts")
+  await expect(counts).toContainText("Answered: 2")
+  await expect(counts).toContainText("Insufficient: 2")
+  await expect(counts).toContainText("Model insufficient: 4")
+  await expect(counts).toContainText("Verified despite negative verdict: 2")
+  await expect(counts).toContainText("Sum withheld: 1")
+
+  const row15 = assistant.locator(`[data-trace-id="${r15.trace_id}"]`)
+  const rowZero = assistant.locator(`[data-trace-id="${rZero.trace_id}"]`)
+  const rowWithheld = assistant.locator(
+    `[data-trace-id="${rWithheld.trace_id}"]`
+  )
+  const rowUnsupported = assistant.locator(
+    `[data-trace-id="${rUnsupported.trace_id}"]`
+  )
+  await expect(row15).toHaveAttribute("data-display-result", "verified_answer")
+  await expect(row15).toContainText(
+    uiText("en-US", "assistantTraces.displayBadge.verified_answer")
+  )
+  await expect(row15).toContainText(
+    uiText("en-US", "assistantTraces.verdict.insufficient")
+  )
+  await expect(rowZero).toHaveAttribute(
+    "data-display-result",
+    "verified_answer"
+  )
+  await expect(rowWithheld).toHaveAttribute(
+    "data-display-result",
+    "verified_withheld"
+  )
+  await expect(rowWithheld).toContainText(
+    uiText("en-US", "assistantTraces.displayBadge.verified_withheld")
+  )
+  await expect(rowUnsupported).toHaveAttribute(
+    "data-display-result",
+    "insufficient"
+  )
+
+  // Separate outcome and model-verdict filters.
+  await assistant
+    .getByTestId("assistant-trace-verdict")
+    .selectOption("insufficient")
+  await expect(rows).toHaveCount(4)
+  await assistant.getByTestId("assistant-trace-state").selectOption("answered")
+  await expect(rows).toHaveCount(2)
+  await expect(row15).toBeVisible()
+  await expect(rowZero).toBeVisible()
+  await assistant
+    .getByTestId("assistant-trace-state")
+    .selectOption("insufficient")
+  await expect(rows).toHaveCount(2)
+  await expect(rowWithheld).toBeVisible()
+  await expect(rowUnsupported).toBeVisible()
+  await assistant.getByTestId("assistant-trace-state").selectOption("")
+  await assistant.getByTestId("assistant-trace-verdict").selectOption("")
+  await expect(rows).toHaveCount(4)
+
+  // Inspector displays all three signals distinctly for all four turns.
+  const detail = assistant.getByTestId("assistant-trace-detail")
+  await row15.click()
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.displayDetail.verified_answer")
+  )
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.verdict.insufficient")
+  )
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.verdictValue.insufficient")
+  )
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.summaryState.available")
+  )
+  await detail
+    .getByRole("button", { name: uiText("en-US", "assistantTraces.back") })
+    .click()
+
+  await rowZero.click()
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.displayDetail.verified_answer")
+  )
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.verdict.insufficient")
+  )
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.summaryState.available")
+  )
+  await detail
+    .getByRole("button", { name: uiText("en-US", "assistantTraces.back") })
+    .click()
+
+  await rowWithheld.click()
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.displayDetail.verified_withheld")
+  )
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.verdict.insufficient")
+  )
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.summaryState.withheld")
+  )
+  await detail
+    .getByRole("button", { name: uiText("en-US", "assistantTraces.back") })
+    .click()
+
+  await rowUnsupported.click()
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.displayDetail.insufficient")
+  )
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.verdictValue.insufficient")
+  )
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.summaryState.none")
+  )
+  await detail
+    .getByRole("button", { name: uiText("en-US", "assistantTraces.back") })
+    .click()
+
+  // Mobile 390px width stays free of horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(rows).toHaveCount(4)
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth)
+  ).toBeLessThanOrEqual(390)
+  expect(fixture.unexpected).toEqual([])
+})
+
+test("unconfirmed server-only, pending browser-first, conflicting, legacy, failed and stopped traces stay distinct without guessing", async ({
+  page,
+}) => {
+  await prepare(page)
+  const fixture = await mcpPage(page, {
+    traceDetail: true,
+    navigate: false,
+    spacePermissions: ["telemetry.trace.read"],
+  })
+  const now = new Date().toISOString()
+  const base: Omit<
+    AssistantTrace,
+    | "trace_id"
+    | "state"
+    | "server_state"
+    | "server_summary"
+    | "display_result"
+    | "verified_answer"
+    | "spans"
+  > = {
+    session_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    turn: 1,
+    created_at: now,
+    mode: "model",
+    scope: "spans",
+    topic: "tokens",
+    total_rows: 5,
+    sample_rows: 5,
+    citation_count: 0,
+    elapsed_ms: 25,
+    attached: false,
+    version: "ava-v1-12345678",
+    source: "signoz",
+  }
+  const serverOnlySpan: AssistantSpan = {
+    span_id: "0000000000000001",
+    parent_span_id: null,
+    name: "assistant.turn",
+    origin: "server",
+    offset_ms: 0,
+    duration_ms: 25,
+    state: "ok",
+  }
+  const browserSpan: AssistantSpan = {
+    ...serverOnlySpan,
+    origin: "browser",
+  }
+  const seeded: AssistantTrace[] = [
+    {
+      ...base,
+      trace_id: "11111111111111111111111111111111",
+      state: "insufficient",
+      server_state: "insufficient",
+      server_summary: "available",
+      display_result: null,
+      verified_answer: false,
+      spans: [serverOnlySpan],
+    },
+    {
+      ...base,
+      trace_id: "22222222222222222222222222222222",
+      state: "insufficient",
+      server_state: null,
+      server_summary: null,
+      display_result: "verified_answer",
+      verified_answer: false,
+      spans: [browserSpan],
+    },
+    {
+      ...base,
+      trace_id: "33333333333333333333333333333333",
+      state: "insufficient",
+      server_state: "insufficient",
+      server_summary: "none",
+      display_result: "verified_answer",
+      verified_answer: false,
+      spans: [browserSpan],
+    },
+    {
+      ...base,
+      trace_id: "44444444444444444444444444444444",
+      state: "insufficient",
+      server_state: "insufficient",
+      server_summary: null,
+      display_result: null,
+      verified_answer: false,
+      spans: [browserSpan],
+    },
+    {
+      ...base,
+      trace_id: "55555555555555555555555555555555",
+      state: "failed",
+      server_state: "failed",
+      server_summary: null,
+      display_result: "failed",
+      verified_answer: false,
+      spans: [{ ...browserSpan, state: "failed" }],
+    },
+    {
+      ...base,
+      trace_id: "66666666666666666666666666666666",
+      state: "stopped",
+      server_state: "insufficient",
+      server_summary: "available",
+      display_result: "stopped",
+      verified_answer: false,
+      spans: [{ ...browserSpan, state: "stopped" }],
+    },
+    {
+      ...base,
+      trace_id: "77777777777777777777777777777777",
+      state: "insufficient",
+      server_state: "insufficient",
+      server_summary: "unavailable",
+      display_result: "verified_unavailable",
+      verified_answer: false,
+      spans: [browserSpan],
+    },
+    {
+      ...base,
+      trace_id: "88888888888888888888888888888888",
+      mode: "local",
+      state: "answered",
+      server_state: null,
+      spans: [browserSpan],
+    },
+  ]
+  await projectApi(page, { initialRecords: seeded })
+  await page.goto(businessUrl)
+  await openHistory(page)
+  const assistant = page.getByTestId("trace-assistant")
+  await assistant.getByTestId("assistant-history-traces").click()
+
+  const rows = assistant.getByTestId("assistant-trace-row")
+  await expect(rows).toHaveCount(8)
+  // None of these rows may be promoted or labeled as a verified answer.
+  await expect(assistant).not.toContainText(
+    uiText("en-US", "assistantTraces.displayBadge.verified_answer")
+  )
+
+  // Verified unavailable row exposes both its display badge and model verdict cue.
+  const rowUnavailable = assistant.locator(
+    '[data-trace-id="77777777777777777777777777777777"]'
+  )
+  await expect(rowUnavailable).toContainText(
+    uiText("en-US", "assistantTraces.displayBadge.verified_unavailable")
+  )
+  await expect(rowUnavailable).toContainText(
+    uiText("en-US", "assistantTraces.verdict.insufficient")
+  )
+
+  const detail = assistant.getByTestId("assistant-trace-detail")
+  const checks: Array<[string, string]> = [
+    [
+      "11111111111111111111111111111111",
+      "assistantTraces.displayDetail.browser_unconfirmed",
+    ],
+    [
+      "22222222222222222222222222222222",
+      "assistantTraces.displayDetail.pending_corroboration",
+    ],
+    [
+      "33333333333333333333333333333333",
+      "assistantTraces.displayDetail.unverified_conflict",
+    ],
+    [
+      "44444444444444444444444444444444",
+      "assistantTraces.displayDetail.legacy_unrecorded",
+    ],
+    [
+      "55555555555555555555555555555555",
+      "assistantTraces.displayDetail.failed",
+    ],
+    [
+      "66666666666666666666666666666666",
+      "assistantTraces.displayDetail.stopped",
+    ],
+    [
+      "77777777777777777777777777777777",
+      "assistantTraces.displayDetail.verified_unavailable",
+    ],
+  ]
+  for (const [id, detailKey] of checks) {
+    await assistant.locator(`[data-trace-id="${id}"]`).click()
+    await expect(detail).toContainText(uiText("en-US", detailKey))
+    await detail
+      .getByRole("button", { name: uiText("en-US", "assistantTraces.back") })
+      .click()
+  }
+
+  // Local trace omitting new optional fields must not render model-only facts.
+  await assistant
+    .locator('[data-trace-id="88888888888888888888888888888888"]')
+    .click()
+  await expect(detail).not.toContainText(
+    uiText("en-US", "assistantTraces.modelVerdict")
+  )
+  await expect(detail).not.toContainText(
+    uiText("en-US", "assistantTraces.serverSummary")
+  )
+  await detail
+    .getByRole("button", { name: uiText("en-US", "assistantTraces.back") })
+    .click()
   expect(fixture.unexpected).toEqual([])
 })

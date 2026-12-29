@@ -31,6 +31,11 @@ const summary = z.discriminatedUnion("scope", [
 
 type Translate = (key: string, values?: Record<string, unknown>) => string
 
+export type UsageDisplayResult =
+  | "verified_answer"
+  | "verified_withheld"
+  | "verified_unavailable"
+
 // Bind the response to the submitted population. Only the server decides
 // whether the reporting calls can be summed without double counting.
 export function usageAnswer(
@@ -39,7 +44,9 @@ export function usageAnswer(
   sample: ReturnType<typeof modelRows>,
   stats: Analysis,
   t: Translate
-) {
+):
+  | { text: string; refs: number[]; displayResult: UsageDisplayResult }
+  | undefined {
   const parsed = summary.safeParse(value)
   if (!parsed.success) return
   const data = parsed.data
@@ -54,6 +61,7 @@ export function usageAnswer(
       return {
         text: t("traceAssistant.tokenSummary.absent", { ref }),
         refs: [],
+        displayResult: "verified_unavailable",
       }
     }
     if (!row || data.tokens !== row.tokens) return
@@ -66,6 +74,8 @@ export function usageAnswer(
               value: tokens(data.tokens),
             }),
       refs: [ref],
+      displayResult:
+        data.tokens === null ? "verified_unavailable" : "verified_answer",
     }
   }
   if (requested.size || data.total_rows !== stats.total) return
@@ -78,6 +88,7 @@ export function usageAnswer(
         total: stats.total,
       }),
       refs: [],
+      displayResult: "verified_unavailable",
     }
   }
 
@@ -138,5 +149,11 @@ export function usageAnswer(
       })
     )
   }
-  return { text: lines.join("\n"), refs }
+  const displayResult: UsageDisplayResult =
+    status === "available"
+      ? "verified_answer"
+      : status === "overlap" || status === "missing_parent"
+        ? "verified_withheld"
+        : "verified_unavailable"
+  return { text: lines.join("\n"), refs, displayResult }
 }

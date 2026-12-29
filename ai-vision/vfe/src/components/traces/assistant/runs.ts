@@ -78,7 +78,16 @@ export function recordQuestion(
     if (finished) return
     finished = true
     signal.removeEventListener("abort", cancel)
-    const receipt = trace?.finish(state, answer?.refs.length)
+    const traceState: RunState =
+      answer?.displayResult === "verified_withheld" ||
+      answer?.displayResult === "verified_unavailable"
+        ? "insufficient"
+        : state
+    const receipt = trace?.finish(
+      traceState,
+      answer?.refs.length,
+      answer?.displayResult ?? traceState
+    )
     add({
       ...start,
       receipt,

@@ -4837,6 +4837,62 @@
       "30": "最近 30 天"
     },
     "allModes": "全部模式",
+    "allVerdicts": "全部模型判定",
+    "verdict": {
+      "answered": "模型判定：支持",
+      "insufficient": "模型判定：证据不足",
+      "failed": "模型判定：失败"
+    },
+    "verdictValue": {
+      "answered": "支持",
+      "insufficient": "证据不足",
+      "failed": "失败"
+    },
+    "verdictPending": "等待服务端判定",
+    "modelVerdict": "模型判定",
+    "modelVerdictCue": "{{verdict}}",
+    "displayedResult": "实际展示结果",
+    "serverSummary": "服务端摘要",
+    "displayBadge": {
+      "verified_answer": "已验证回答",
+      "verified_withheld": "已扣留小计",
+      "verified_unavailable": "用量不可用",
+      "pending_corroboration": "待服务端核验",
+      "unverified_conflict": "未通过核验"
+    },
+    "displayCue": {
+      "browser_unconfirmed": "未确认前端展示"
+    },
+    "displayDetail": {
+      "verified_answer": "已验证数值回答",
+      "verified_withheld": "已验证 · 已扣留小计",
+      "verified_unavailable": "已验证 · 用量不可用",
+      "pending_corroboration": "待服务端证据佐证",
+      "unverified_conflict": "未确认（前后端证据不一致）",
+      "browser_unconfirmed": "未确认（缺少浏览器上报）",
+      "legacy_unrecorded": "未记录（旧客户端或历史轨迹）",
+      "answered": "已回答",
+      "insufficient": "证据不足",
+      "failed": "失败",
+      "stopped": "已停止"
+    },
+    "summaryState": {
+      "available": "已生成数值摘要",
+      "withheld": "已扣留小计",
+      "unavailable": "用量不可用",
+      "none": "无",
+      "unrecorded": "未记录"
+    },
+    "counts": {
+      "answered": "已回答：{{count}}",
+      "insufficient": "证据不足：{{count}}",
+      "failed": "失败：{{count}}",
+      "stopped": "已停止：{{count}}",
+      "modelInsufficient": "模型判证据不足：{{count}}",
+      "verifiedWithNegativeVerdict": "负判定仍交付已验证回答：{{count}}",
+      "withheld": "已扣留小计：{{count}}",
+      "unavailable": "用量不可用：{{count}}"
+    },
     "mode": {
       "local": "本地分析",
       "model": "模型问答",
