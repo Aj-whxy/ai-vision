@@ -4851,6 +4851,63 @@
       "30": "過去 30 日間"
     },
     "allModes": "すべてのモード",
+    "allVerdicts": "すべてのモデル判定",
+    "verdict": {
+      "answered": "モデル判定：根拠あり",
+      "insufficient": "モデル判定：根拠不足",
+      "failed": "モデル判定：失敗"
+    },
+    "verdictValue": {
+      "answered": "根拠あり",
+      "insufficient": "根拠不足",
+      "failed": "失敗"
+    },
+    "verdictPending": "サーバー判定待ち",
+    "verdictNotRequested": "モデル未呼び出し",
+    "modelVerdict": "モデル判定",
+    "modelVerdictCue": "{{verdict}}",
+    "displayedResult": "表示結果",
+    "serverSummary": "サーバー要約",
+    "displayBadge": {
+      "verified_answer": "検証済みの回答",
+      "verified_withheld": "小計を保留",
+      "verified_unavailable": "使用量を取得不可",
+      "pending_corroboration": "サーバー確認待ち",
+      "unverified_conflict": "未確認"
+    },
+    "displayCue": {
+      "browser_unconfirmed": "表示未確認"
+    },
+    "displayDetail": {
+      "verified_answer": "検証済みの数値回答",
+      "verified_withheld": "検証済み・小計を保留",
+      "verified_unavailable": "検証済み・使用量を取得不可",
+      "pending_corroboration": "サーバー根拠の確認待ち",
+      "unverified_conflict": "未確認（サーバー根拠と不一致）",
+      "browser_unconfirmed": "未確認（ブラウザー報告なし）",
+      "legacy_unrecorded": "未記録（旧クライアントまたは旧トレース）",
+      "answered": "回答済み",
+      "insufficient": "根拠不足",
+      "failed": "失敗",
+      "stopped": "停止"
+    },
+    "summaryState": {
+      "available": "数値要約あり",
+      "withheld": "小計を保留",
+      "unavailable": "使用量を取得不可",
+      "none": "なし",
+      "unrecorded": "未記録"
+    },
+    "counts": {
+      "answered": "回答済み：{{count}}",
+      "insufficient": "根拠不足：{{count}}",
+      "failed": "失敗：{{count}}",
+      "stopped": "停止：{{count}}",
+      "modelInsufficient": "モデル根拠不足：{{count}}",
+      "verifiedWithNegativeVerdict": "負判定でも検証済み回答：{{count}}",
+      "withheld": "小計を保留：{{count}}",
+      "unavailable": "使用量を取得不可：{{count}}"
+    },
     "mode": {
       "local": "ローカル分析",
       "model": "モデル",
@@ -4882,6 +4939,7 @@
     "rows": "元のレコード数",
     "sample": "モデル用の抽出件数",
     "citations": "参照数",
+    "modelCitations": "モデル応答の参照数",
     "attached": "抜粋を添付",
     "yes": "あり",
     "no": "なし",

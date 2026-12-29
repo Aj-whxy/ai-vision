@@ -4851,6 +4851,63 @@
       "30": "Last 30 days"
     },
     "allModes": "All modes",
+    "allVerdicts": "All model verdicts",
+    "verdict": {
+      "answered": "Model: Supported",
+      "insufficient": "Model: Insufficient",
+      "failed": "Model: Failed"
+    },
+    "verdictValue": {
+      "answered": "Supported",
+      "insufficient": "Insufficient",
+      "failed": "Failed"
+    },
+    "verdictPending": "Pending server verdict",
+    "verdictNotRequested": "Model not requested",
+    "modelVerdict": "Model verdict",
+    "modelVerdictCue": "{{verdict}}",
+    "displayedResult": "Displayed result",
+    "serverSummary": "Server summary",
+    "displayBadge": {
+      "verified_answer": "Verified answer",
+      "verified_withheld": "Sum withheld",
+      "verified_unavailable": "Usage unavailable",
+      "pending_corroboration": "Pending check",
+      "unverified_conflict": "Unverified"
+    },
+    "displayCue": {
+      "browser_unconfirmed": "Display unconfirmed"
+    },
+    "displayDetail": {
+      "verified_answer": "Verified numeric answer",
+      "verified_withheld": "Verified · sum withheld",
+      "verified_unavailable": "Verified · usage unavailable",
+      "pending_corroboration": "Pending server corroboration",
+      "unverified_conflict": "Not confirmed (evidence mismatch)",
+      "browser_unconfirmed": "Not confirmed (browser report missing)",
+      "legacy_unrecorded": "Not recorded (older client or trace)",
+      "answered": "Answered",
+      "insufficient": "Insufficient evidence",
+      "failed": "Failed",
+      "stopped": "Stopped"
+    },
+    "summaryState": {
+      "available": "Numeric summary available",
+      "withheld": "Sum withheld",
+      "unavailable": "Usage unavailable",
+      "none": "None",
+      "unrecorded": "Not recorded"
+    },
+    "counts": {
+      "answered": "Answered: {{count}}",
+      "insufficient": "Insufficient: {{count}}",
+      "failed": "Failed: {{count}}",
+      "stopped": "Stopped: {{count}}",
+      "modelInsufficient": "Model insufficient: {{count}}",
+      "verifiedWithNegativeVerdict": "Verified despite negative verdict: {{count}}",
+      "withheld": "Sum withheld: {{count}}",
+      "unavailable": "Usage unavailable: {{count}}"
+    },
     "mode": {
       "local": "Local analysis",
       "model": "Model",
@@ -4882,6 +4939,7 @@
     "rows": "Source records",
     "sample": "Sampled for model",
     "citations": "Citations",
+    "modelCitations": "Model response citations",
     "attached": "Excerpt attached",
     "yes": "Yes",
     "no": "No",
