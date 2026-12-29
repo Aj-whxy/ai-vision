@@ -320,7 +320,14 @@ export function TraceInspector({
           const facts: [string, string | number][] = [
             [t("assistantTraces.rows"), trace.total_rows],
             [t("assistantTraces.sample"), trace.sample_rows ?? "—"],
-            [t("assistantTraces.citations"), trace.citation_count],
+            [
+              t(
+                trace.mode === "model" && trace.server_state
+                  ? "assistantTraces.modelCitations"
+                  : "assistantTraces.citations"
+              ),
+              trace.citation_count,
+            ],
             [
               t("assistantTraces.attached"),
               t(trace.attached ? "assistantTraces.yes" : "assistantTraces.no"),

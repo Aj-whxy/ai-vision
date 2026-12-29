@@ -4939,6 +4939,7 @@
     "rows": "元のレコード数",
     "sample": "モデル用の抽出件数",
     "citations": "参照数",
+    "modelCitations": "モデル応答の参照数",
     "attached": "抜粋を添付",
     "yes": "あり",
     "no": "なし",

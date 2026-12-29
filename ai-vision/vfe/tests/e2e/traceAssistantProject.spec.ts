@@ -790,6 +790,9 @@ test("negative model verdicts stay distinct from verified 15-token, zero-token, 
   const detail = assistant.getByTestId("assistant-trace-detail")
   await row15.click()
   await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.modelCitations")
+  )
+  await expect(detail).toContainText(
     uiText("en-US", "assistantTraces.displayDetail.verified_answer")
   )
   await expect(detail).toContainText(
@@ -1603,6 +1606,248 @@ test("an offscreen reply below the chat fold stays unconfirmed until scrolled in
   ).toHaveAttribute("data-display-result", "verified_answer")
   await expect(
     viewed.assistant.getByTestId("assistant-trace-counts")
+  ).toContainText("Verified despite negative verdict: 1")
+  expect(fixture.unexpected).toEqual([])
+})
+
+test("an exposed card padding edge does not confirm an unseen subtotal until the value enters view", async ({
+  page,
+}) => {
+  await prepare(page)
+  const fixture = await mcpPage(page, {
+    traceDetail: true,
+    navigate: false,
+    spacePermissions: [
+      "telemetry.trace.read",
+      "model_connection.read",
+      "diagnosis.execute",
+    ],
+  })
+  const { reports, recordServerTurn } = await projectApi(page)
+  const model = {
+    uuid: "connection-a",
+    space_uuid: "space-a",
+    name: "Trace review",
+    endpoint: "https://example.invalid/v1",
+    model_name: "review-model",
+    api_key_configured: true,
+    status: "available",
+  }
+  await page.route("**/spaces/space-a/diagnose/model-connections", (route) =>
+    route.fulfill({ json: { code: 0, data: { items: [model], total: 1 } } })
+  )
+
+  let releaseAsk: (() => void) | undefined
+  let askHold: Promise<void> = Promise.resolve()
+  let latestModelTraceId = ""
+  await page.route("**/spaces/space-a/trace-assistant/ask", async (route) => {
+    const req = route.request()
+    const payload = req.postDataJSON() as {
+      total_rows: number
+      rows: Array<{ ref: number; call_type?: string; tokens: number | null }>
+      summary: { tokens_count: number }
+    }
+    const traceId = req.headers()["x-ava-trace-id"]
+    const sessionId = req.headers()["x-ava-session-id"]
+    const turn = Number(req.headers()["x-ava-turn"] || "6")
+    latestModelTraceId = traceId
+    const modelRows = payload.rows.filter((r) => r.call_type === "model")
+    const reportedModels = modelRows.filter((r) => r.tokens !== null)
+    const unknownTypes = payload.rows.filter(
+      (r) => !r.call_type || r.call_type === "unknown"
+    ).length
+    recordServerTurn({
+      trace_id: traceId,
+      session_id: sessionId,
+      turn,
+      created_at: new Date().toISOString(),
+      mode: "model",
+      scope: "spans",
+      topic: "tokens",
+      state: "insufficient",
+      server_state: "insufficient",
+      server_summary: "available",
+      display_result: null,
+      verified_answer: false,
+      total_rows: payload.total_rows,
+      sample_rows: payload.rows.length,
+      citation_count: 0,
+      elapsed_ms: 40,
+      attached: false,
+      version: "ava-v1",
+      source: "signoz",
+      spans: [
+        {
+          span_id: "0000000000000001",
+          parent_span_id: null,
+          name: "assistant.turn",
+          origin: "server",
+          offset_ms: 0,
+          duration_ms: 40,
+          state: "ok",
+        },
+      ],
+    })
+    await askHold
+    return route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          supported: false,
+          answer: "Cannot confirm actual consumption.",
+          token_summary: {
+            scope: "loaded",
+            total_rows: payload.total_rows,
+            measured_rows: payload.summary.tokens_count,
+            model_calls: modelRows.length,
+            reported_model_calls: reportedModels.length,
+            missing_model_calls: modelRows.length - reportedModels.length,
+            unknown_call_types: unknownTypes,
+            reported_model_tokens: 15,
+            subtotal_status: "available",
+          },
+        },
+      },
+    })
+  })
+
+  async function returnWithOnlyCardEdgeExposed() {
+    latestModelTraceId = ""
+    await page.goto(businessUrl)
+    const drawer = page.getByTestId("native-trace-detail")
+    await drawer.getByTestId("trace-assistant-open").click()
+    const assistant = drawer.getByTestId("trace-assistant")
+    const composer = assistant.locator("textarea")
+
+    await assistant.getByTestId("ask-errors").click()
+    await expect(assistant.getByTestId("assistant-view-trace")).toHaveCount(1)
+    for (let i = 2; i <= 5; i++) {
+      await composer.fill("What failed?")
+      await composer.press("Enter")
+      await expect(assistant.getByTestId("assistant-view-trace")).toHaveCount(i)
+    }
+
+    const connection = assistant.getByTestId("trace-assistant-model")
+    await connection.selectOption(model.uuid)
+    askHold = new Promise<void>((resolve) => {
+      releaseAsk = resolve
+    })
+    await composer.fill("How many tokens did this trace actually consume?")
+    await composer.press("Enter")
+    await expect.poll(() => latestModelTraceId).not.toBe("")
+
+    // Open the most recent (5th) turn's execution details while the model request is pending.
+    await assistant.getByTestId("assistant-view-trace").last().click()
+    await expect(assistant.getByTestId("assistant-trace-detail")).toBeVisible()
+    releaseAsk?.()
+    await expect(assistant.getByTestId("question-history-open")).toBeEnabled()
+
+    // Return to chat. Position scroll so only ~5px of the card's top border/padding is exposed
+    // above the scroll pane bottom while the actual "15 tokens" text Range stays completely clipped.
+    await assistant.getByTestId("question-history-open").click()
+    const subtotal = assistant.getByTestId("recorded-tokens")
+    await expect(subtotal).toBeAttached()
+    const scroller = assistant.locator('[role="log"]').locator("../..")
+    const edgeGeometry = await subtotal.evaluate((card) => {
+      const pane = card.closest('[role="log"]')?.parentElement?.parentElement
+      if (!pane) throw new Error("missing chat scroll pane")
+      const paneRect = pane.getBoundingClientRect()
+      const cardRect = card.getBoundingClientRect()
+      // Adjust scrollTop only if needed so exactly ~5px of the card top padding peeks above paneBottom.
+      const desiredCardTop = paneRect.bottom - 5
+      if (
+        cardRect.top >= paneRect.bottom ||
+        cardRect.top < paneRect.bottom - 8
+      ) {
+        pane.scrollTop += cardRect.top - desiredCardTop
+      }
+      const nextCardRect = card.getBoundingClientRect()
+      const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT)
+      let valueTop = Infinity
+      let node: Node | null = walker.nextNode()
+      while (node) {
+        const text = node.textContent ?? ""
+        const idx = text.indexOf("15 tokens")
+        if (idx !== -1) {
+          const range = document.createRange()
+          range.setStart(node, idx)
+          range.setEnd(node, idx + "15 tokens".length)
+          valueTop = range.getBoundingClientRect().top
+          break
+        }
+        node = walker.nextNode()
+      }
+      return {
+        paneBottom: paneRect.bottom,
+        cardTop: nextCardRect.top,
+        valueTop,
+      }
+    })
+    // Card edge peeks into view, while the actual "15 tokens" value stays strictly below paneBottom.
+    expect(edgeGeometry.cardTop).toBeLessThan(edgeGeometry.paneBottom)
+    expect(edgeGeometry.valueTop).toBeGreaterThanOrEqual(
+      edgeGeometry.paneBottom
+    )
+    return { assistant, scroller, subtotal, modelTraceId: latestModelTraceId }
+  }
+
+  // Path 1: Only the card edge shows -> 0 confirmations before scrolling and after reload.
+  const edgeOnly = await returnWithOnlyCardEdgeExposed()
+  const countEdgeOnly = () =>
+    reports.filter((r) => r.trace_id === edgeOnly.modelTraceId).length
+  await page.waitForTimeout(150)
+  expect(countEdgeOnly()).toBe(0)
+
+  await page.reload()
+  await openHistory(page)
+  const afterReload = page.getByTestId("trace-assistant")
+  await afterReload.getByTestId("assistant-history-traces").click()
+  await afterReload
+    .getByTestId("assistant-trace-state")
+    .selectOption("answered")
+  await afterReload
+    .getByTestId("assistant-trace-verdict")
+    .selectOption("insufficient")
+  await expect(afterReload.getByTestId("assistant-trace-row")).toHaveCount(0)
+  await afterReload.getByTestId("assistant-trace-state").selectOption("")
+  await expect(
+    afterReload.locator(`[data-trace-id="${edgeOnly.modelTraceId}"]`)
+  ).toHaveAttribute("data-display-result", "browser_unconfirmed")
+
+  // Path 2: 0 while only card edge shows -> 1 once "15 tokens" scrolls into view -> still 1 after repeated scrolling.
+  const scrolled = await returnWithOnlyCardEdgeExposed()
+  const countScrolled = () =>
+    reports.filter((r) => r.trace_id === scrolled.modelTraceId).length
+  await page.waitForTimeout(150)
+  expect(countScrolled()).toBe(0)
+
+  await scrolled.subtotal.scrollIntoViewIfNeeded()
+  await expect.poll(countScrolled).toBe(1)
+
+  // Scroll back above the card and down to the subtotal repeatedly -> count stays 1.
+  for (let i = 0; i < 2; i++) {
+    await scrolled.scroller.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await page.waitForTimeout(50)
+    await scrolled.subtotal.scrollIntoViewIfNeeded()
+    await page.waitForTimeout(50)
+  }
+  expect(countScrolled()).toBe(1)
+
+  await scrolled.assistant.getByTestId("question-history-open").click()
+  await scrolled.assistant.getByTestId("assistant-history-traces").click()
+  await scrolled.assistant
+    .getByTestId("assistant-trace-state")
+    .selectOption("answered")
+  await scrolled.assistant
+    .getByTestId("assistant-trace-verdict")
+    .selectOption("insufficient")
+  await expect(
+    scrolled.assistant.getByTestId("assistant-trace-row")
+  ).toHaveCount(1)
+  await expect(
+    scrolled.assistant.getByTestId("assistant-trace-counts")
   ).toContainText("Verified despite negative verdict: 1")
   expect(fixture.unexpected).toEqual([])
 })

@@ -1384,3 +1384,76 @@ class AssistantProjectTests(TestCase):
         self.assertEqual(matched_withheld["state"], "insufficient")
         self.assertEqual(matched_withheld["display_result"], "verified_withheld")
         self.assertFalse(matched_withheld["verified_answer"])
+
+        # 6f. Same-state conflicting follow-up against server_summary="available" returns 409
+        # and leaves the empty display_result slot open for a subsequent matching confirmation.
+        t_slot, body, headers, event = self._usage_turn()
+        self.assertEqual(
+            self.client.post(self.ask_url, body, format="json", **headers).status_code,
+            200,
+        )
+        self.report(event)  # state="insufficient", display_result omitted -> 200
+        self.assertEqual(
+            self.client.post(
+                self.url,
+                event | {"display_result": "verified_withheld"},
+                format="json",
+            ).status_code,
+            409,
+        )
+        still_open = self.get(f"{self.url}/{t_slot}")
+        self.assertEqual(still_open["state"], "insufficient")
+        self.assertIsNone(still_open["display_result"])
+        self.assertFalse(still_open["verified_answer"])
+        # Matching retry now fills the open slot and promotes to verified_answer=True.
+        self.report(event | {"display_result": "verified_answer"})
+        confirmed_slot = self.get(f"{self.url}/{t_slot}")
+        self.assertEqual(confirmed_slot["state"], "answered")
+        self.assertEqual(confirmed_slot["display_result"], "verified_answer")
+        self.assertTrue(confirmed_slot["verified_answer"])
+
+        # 6g. Pre-0064 legacy model row (server_summary=None, display_result=None)
+        # rejects a conflicting plain-prose state flip with 409 instead of matching None == None.
+        t_legacy_flip, _, _, event = self._usage_turn()
+        legacy_row = TraceAssistantTrace.objects.create(
+            space=self.space,
+            user=self.dev,
+            trace_id=t_legacy_flip,
+            session_id=event["session_id"],
+            turn=event["turn"],
+            mode="model",
+            scope="spans",
+            source="signoz",
+            topic=event["topic"],
+            state="insufficient",
+            server_state="insufficient",
+            server_summary=None,
+            display_result=None,
+            total_rows=event["total_rows"],
+            sample_rows=event["sample_rows"],
+            citation_count=0,
+            elapsed_ms=event["elapsed_ms"],
+            attached=False,
+            browser_steps=event["steps"],
+            server_steps=[step("model.trial", 0, 12), step("answer.validate", 12, 2)],
+        )
+        # Match hashed session_id used by _merge.
+        from ..services.assistant_project import _session
+
+        class _Ctx:
+            space = self.space
+            user = self.dev
+
+        legacy_row.session_id = _session(_Ctx(), event["session_id"])
+        legacy_row.save(update_fields=["session_id"])
+        self.assertEqual(
+            self.client.post(
+                self.url,
+                event | {"state": "answered", "display_result": "answered"},
+                format="json",
+            ).status_code,
+            409,
+        )
+        legacy_after = self.get(f"{self.url}/{t_legacy_flip}")
+        self.assertEqual(legacy_after["state"], "insufficient")
+        self.assertIsNone(legacy_after["display_result"])

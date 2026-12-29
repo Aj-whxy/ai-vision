@@ -4939,6 +4939,7 @@
     "rows": "Source records",
     "sample": "Sampled for model",
     "citations": "Citations",
+    "modelCitations": "Model response citations",
     "attached": "Excerpt attached",
     "yes": "Yes",
     "no": "No",

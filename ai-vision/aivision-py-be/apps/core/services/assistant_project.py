@@ -298,6 +298,9 @@ def _merge(ctx, trace_id, fields):
             # Allow a single matching display confirmation after an initial
             # browser report without display_result, while preserving terminal
             # states and rejecting conflicting transitions.
+            expected_summary = _VERIFIED_DISPLAY_TO_SUMMARY.get(
+                incoming_display
+            )
             if trace.state in ("failed", "stopped"):
                 if (
                     fields["state"] != trace.state
@@ -306,11 +309,18 @@ def _merge(ctx, trace_id, fields):
                     return False
             elif fields["state"] in ("failed", "stopped"):
                 return False
+            elif (
+                trace.mode == "model"
+                and trace.server_steps is not None
+                and expected_summary is not None
+                and expected_summary != trace.server_summary
+            ):
+                return False
             elif fields["state"] != trace.state and not (
                 trace.mode == "model"
                 and trace.server_steps is not None
-                and _VERIFIED_DISPLAY_TO_SUMMARY.get(incoming_display)
-                == trace.server_summary
+                and expected_summary is not None
+                and expected_summary == trace.server_summary
             ):
                 return False
             trace.display_result = incoming_display

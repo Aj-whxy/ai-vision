@@ -4925,6 +4925,7 @@
     "rows": "源记录数",
     "sample": "模型采样数",
     "citations": "引用数",
+    "modelCitations": "模型原回答引用数",
     "attached": "携带摘录",
     "yes": "是",
     "no": "否",
