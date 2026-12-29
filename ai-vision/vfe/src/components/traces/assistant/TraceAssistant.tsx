@@ -1298,6 +1298,7 @@ function Conversation({
               <TraceAnswer
                 key={i}
                 {...{ answer, rows, scope, onInspect }}
+                visible={!hidden && !analyzing && !browsing && !inspecting}
                 onFilter={
                   i === answers.length - 1 && !pending && !connection
                     ? (filters) => {

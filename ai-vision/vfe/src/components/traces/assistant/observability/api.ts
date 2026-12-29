@@ -20,6 +20,12 @@ export type DisplayKind =
   | "stopped"
 
 export function resolveDisplayKind(trace: AssistantTrace): DisplayKind {
+  if (trace.mode === "model" && !trace.display_result) {
+    const hasBrowser = (trace.spans ?? []).some(
+      (span) => span.origin === "browser"
+    )
+    return hasBrowser ? "legacy_unrecorded" : "browser_unconfirmed"
+  }
   if (trace.state === "failed" || trace.state === "stopped") return trace.state
   if (trace.verified_answer) return "verified_answer"
   if (
@@ -38,12 +44,6 @@ export function resolveDisplayKind(trace: AssistantTrace): DisplayKind {
     trace.display_result === "verified_unavailable"
   ) {
     return !trace.server_state ? "pending_corroboration" : "unverified_conflict"
-  }
-  if (trace.mode === "model" && !trace.display_result) {
-    const hasBrowser = (trace.spans ?? []).some(
-      (span) => span.origin === "browser"
-    )
-    return hasBrowser ? "legacy_unrecorded" : "browser_unconfirmed"
   }
   return trace.state
 }

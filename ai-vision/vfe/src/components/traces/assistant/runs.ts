@@ -86,7 +86,8 @@ export function recordQuestion(
     const receipt = trace?.finish(
       traceState,
       answer?.refs.length,
-      answer?.displayResult ?? traceState
+      answer?.displayResult ?? traceState,
+      answer ? { defer: true } : undefined
     )
     add({
       ...start,

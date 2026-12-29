@@ -284,9 +284,41 @@ def _merge(ctx, trace_id, fields):
     if browser and trace.browser_steps is not None:
         # Validated server metrics can supersede the counts in an earlier
         # browser receipt, even when that receipt is retried byte-for-byte.
-        return trace.browser_steps == fields["browser_steps"] and (
-            trace.display_result == fields.get("display_result")
-        )
+        if trace.browser_steps != fields["browser_steps"]:
+            return False
+        incoming_display = fields.get("display_result")
+        if trace.display_result == incoming_display:
+            return True
+        if trace.display_result is None and incoming_display is not None:
+            # Allow a single matching display confirmation after an initial
+            # browser report without display_result, while preserving terminal
+            # states and rejecting conflicting transitions.
+            if trace.state in ("failed", "stopped"):
+                if (
+                    fields["state"] != trace.state
+                    or incoming_display != trace.state
+                ):
+                    return False
+            elif fields["state"] in ("failed", "stopped"):
+                return False
+            elif (
+                trace.mode != "model"
+                or trace.server_steps is None
+                or incoming_display not in VERIFIED_DISPLAY_RESULTS
+            ) and fields["state"] != trace.state:
+                return False
+            trace.display_result = incoming_display
+            trace.state = _resolve_state(
+                mode=trace.mode,
+                browser_state=fields["state"],
+                display_result=trace.display_result,
+                has_server=trace.server_steps is not None,
+                server_state=trace.server_state,
+                server_summary=trace.server_summary,
+            )
+            trace.save(update_fields=["display_result", "state", "gmt_modified"])
+            return True
+        return False
     if not browser and trace.server_steps is not None:
         return True
 

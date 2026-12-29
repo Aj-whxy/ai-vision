@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { ArrowUpRight, CircleAlert, Workflow } from "lucide-react"
 import { formatDurationMs } from "@/components/traces-otel/format"
@@ -22,17 +22,46 @@ export function TraceAnswer({
   answer,
   rows,
   scope,
+  visible = true,
   onInspect,
   onFilter,
 }: {
   answer: Answer
   rows: EvidenceRow[]
   scope: Scope
+  visible?: boolean
   onInspect: (id: string) => void
   onFilter?: (filters: CallFilters) => void
 }) {
   const { t, i18n } = useTranslation()
   const { topic, selection, verifiedUsage } = answer
+  const containerRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const confirm = answer.receipt?.confirmDisplay
+    const el = containerRef.current
+    if (!visible || !confirm || !el) return
+    const isRenderedVisible = () => {
+      if (el.closest("[hidden]")) return false
+      const rects = el.getClientRects()
+      return (
+        rects.length > 0 &&
+        Array.from(rects).some((rect) => rect.width > 0 && rect.height > 0)
+      )
+    }
+    if (isRenderedVisible()) {
+      confirm()
+      return
+    }
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(() => {
+      if (isRenderedVisible()) {
+        observer.disconnect()
+        confirm()
+      }
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [visible, answer.receipt])
   // Do not enlarge journal entries or model context when browsing more calls.
   const [expanded, setExpanded] = useState<{ answer: Answer; refs: number[] }>()
   const refs = expanded?.answer === answer ? expanded.refs : answer.refs
@@ -80,7 +109,10 @@ export function TraceAnswer({
       : []
   const showChart = points.length > 1 && points.some((p) => p.value > 0)
   return (
-    <div className="space-y-3 text-sm [overflow-wrap:anywhere]">
+    <div
+      ref={containerRef}
+      className="space-y-3 text-sm [overflow-wrap:anywhere]"
+    >
       <p className="ml-auto w-fit max-w-[90%] rounded-2xl rounded-br-sm bg-muted px-3.5 py-2 whitespace-pre-wrap">
         {answer.question}
       </p>

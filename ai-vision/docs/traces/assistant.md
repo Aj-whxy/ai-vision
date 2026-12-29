@@ -402,13 +402,23 @@ authentication, CSRF on writes and private, non-cacheable success responses.
 Model turns record three distinct signals: `server_state` (the model's own
 verdict), `server_summary` (whether Django generated an `available`, `withheld`,
 `unavailable` or `none` token summary) and `display_result` (optional browser
-confirmation of what the user actually saw). A turn is promoted to `state="answered"`
-with `verified_answer=true` only when matching server evidence (`server_summary="available"`,
-non-failed `server_state`) and browser confirmation (`display_result="verified_answer"`)
-are both present, regardless of arrival order. Browser-first turns stay unpromoted
-until corroborated, confirmed `withheld`/`unavailable` summaries stay out of `answered`,
-`failed`/`stopped` outcomes remain distinct, and server-only or older traces preserve
-`server_state` with `display_result=null` without guessing what appeared in the browser.
+confirmation recorded once the answer first renders in visible chat). A turn is
+promoted to `state="answered"` with `verified_answer=true` only when matching
+server evidence (`server_summary="available"`, non-failed `server_state`) and
+browser confirmation (`display_result="verified_answer"`) are both present,
+regardless of arrival order. Browser-first turns stay unpromoted until
+corroborated, a matching follow-up may populate `display_result` once when an
+initial browser event omitted it (without changing terminal states or accepting
+conflicting updates), confirmed `withheld`/`unavailable` summaries stay out of
+`answered`, `failed`/`stopped` outcomes remain distinct, and server-only or
+older traces preserve `server_state` with `display_result=null` without guessing
+what appeared in the browser.
+
+**Rollout order:** Apply migration `core.0064_trace_assistant_verdict_display`
+and upgrade the backend before deploying the updated frontend. Older backends
+reject `display_result` on `POST .../project/traces` and the `verdict` query
+parameter on `GET .../project/traces` with HTTP `422`, whereas the upgraded
+backend remains compatible with older browser clients omitting `display_result`.
 
 The read window is 30 days. Later writes remove up to 100 expired rows at
 a time. Browser reports and feedback share a 120 writes/minute per-user

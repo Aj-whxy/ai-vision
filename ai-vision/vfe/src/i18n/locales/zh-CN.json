@@ -4849,13 +4849,14 @@
       "failed": "失败"
     },
     "verdictPending": "等待服务端判定",
+    "verdictNotRequested": "未请求模型",
     "modelVerdict": "模型判定",
     "modelVerdictCue": "{{verdict}}",
     "displayedResult": "实际展示结果",
     "serverSummary": "服务端摘要",
     "displayBadge": {
       "verified_answer": "已验证回答",
-      "verified_withheld": "已扣留小计",
+      "verified_withheld": "暂不合计",
       "verified_unavailable": "用量不可用",
       "pending_corroboration": "待服务端核验",
       "unverified_conflict": "未通过核验"
@@ -4865,7 +4866,7 @@
     },
     "displayDetail": {
       "verified_answer": "已验证数值回答",
-      "verified_withheld": "已验证 · 已扣留小计",
+      "verified_withheld": "已验证 · 暂不合计",
       "verified_unavailable": "已验证 · 用量不可用",
       "pending_corroboration": "待服务端证据佐证",
       "unverified_conflict": "未确认（前后端证据不一致）",
@@ -4878,7 +4879,7 @@
     },
     "summaryState": {
       "available": "已生成数值摘要",
-      "withheld": "已扣留小计",
+      "withheld": "暂不合计",
       "unavailable": "用量不可用",
       "none": "无",
       "unrecorded": "未记录"
@@ -4888,9 +4889,9 @@
       "insufficient": "证据不足：{{count}}",
       "failed": "失败：{{count}}",
       "stopped": "已停止：{{count}}",
-      "modelInsufficient": "模型判证据不足：{{count}}",
-      "verifiedWithNegativeVerdict": "负判定仍交付已验证回答：{{count}}",
-      "withheld": "已扣留小计：{{count}}",
+      "modelInsufficient": "模型判定证据不足：{{count}}",
+      "verifiedWithNegativeVerdict": "模型判定证据不足但已展示验证数值：{{count}}",
+      "withheld": "暂不合计：{{count}}",
       "unavailable": "用量不可用：{{count}}"
     },
     "mode": {

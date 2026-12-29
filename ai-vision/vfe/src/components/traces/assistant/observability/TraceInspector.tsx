@@ -327,6 +327,15 @@ export function TraceInspector({
             ],
           ]
           if (showModelSignals) {
+            const spans = trace.spans ?? []
+            const endedBeforeModel =
+              !trace.server_state &&
+              (trace.state === "stopped" || trace.state === "failed") &&
+              spans.some((span) => span.origin === "browser") &&
+              !spans.some(
+                (span) =>
+                  span.name === "model.request" || span.origin === "server"
+              )
             facts.push(
               [
                 t("assistantTraces.displayedResult"),
@@ -336,7 +345,11 @@ export function TraceInspector({
                 t("assistantTraces.modelVerdict"),
                 trace.server_state
                   ? t("assistantTraces.verdictValue." + trace.server_state)
-                  : t("assistantTraces.verdictPending"),
+                  : t(
+                      endedBeforeModel
+                        ? "assistantTraces.verdictNotRequested"
+                        : "assistantTraces.verdictPending"
+                    ),
               ],
               [
                 t("assistantTraces.serverSummary"),

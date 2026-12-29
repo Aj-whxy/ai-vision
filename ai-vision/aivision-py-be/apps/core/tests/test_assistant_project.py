@@ -1111,3 +1111,191 @@ class AssistantProjectTests(TestCase):
                 res = self.client.post(self.url, bad_event, format="json")
                 self.assertEqual(res.status_code, 422)
                 self.assertNotIn("private", str(res.data))
+
+    def test_one_time_display_confirmation_after_initial_browser_event(self):
+        # 1. Without a model call yet: initial report omitting display_result (200),
+        # then matching one-time confirmation with verified_answer (200, stays pending),
+        # then idempotent duplicate (200), then conflicting update (409), then server corroborates.
+        t_pending, body, headers, event = self._usage_turn()
+        detail = f"{self.url}/{t_pending}"
+        self.report(event)  # display_result omitted
+        initial = self.get(detail)
+        self.assertEqual(initial["state"], "insufficient")
+        self.assertIsNone(initial["display_result"])
+        self.assertFalse(initial["verified_answer"])
+        self.assertEqual(
+            self.client.patch(detail, {"helpful": True}, format="json").status_code,
+            200,
+        )
+
+        confirmed = event | {"display_result": "verified_answer"}
+        self.report(confirmed)  # one-time None -> verified_answer succeeds (200)
+        after_confirm = self.get(detail)
+        self.assertEqual(after_confirm["state"], "insufficient")
+        self.assertEqual(after_confirm["display_result"], "verified_answer")
+        self.assertFalse(after_confirm["verified_answer"])
+        self.assertIs(after_confirm["helpful"], True)
+
+        # Duplicate retry with same display_result stays idempotent (200).
+        self.report(confirmed)
+        # Conflicting updates (different display_result or omitted display_result) return 409.
+        self.assertEqual(
+            self.client.post(
+                self.url,
+                event | {"display_result": "insufficient"},
+                format="json",
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.post(self.url, event, format="json").status_code,
+            409,
+        )
+
+        # Server arrives later with available summary and promotes the confirmed turn.
+        self.assertEqual(
+            self.client.post(self.ask_url, body, format="json", **headers).status_code,
+            200,
+        )
+        promoted = self.get(detail)
+        self.assertEqual(promoted["state"], "answered")
+        self.assertEqual(promoted["server_state"], "insufficient")
+        self.assertEqual(promoted["server_summary"], "available")
+        self.assertEqual(promoted["display_result"], "verified_answer")
+        self.assertTrue(promoted["verified_answer"])
+        self.assertIs(promoted["helpful"], True)
+
+        # 2. Server arrived first: initial browser event without display_result stays unpromoted,
+        # then matching one-time confirmation promotes immediately.
+        t_srv_first, body, headers, event = self._usage_turn()
+        self.assertEqual(
+            self.client.post(self.ask_url, body, format="json", **headers).status_code,
+            200,
+        )
+        self.report(event)
+        before_confirm = self.get(f"{self.url}/{t_srv_first}")
+        self.assertEqual(before_confirm["state"], "insufficient")
+        self.assertIsNone(before_confirm["display_result"])
+        self.assertFalse(before_confirm["verified_answer"])
+        self.report(event | {"display_result": "verified_answer"})
+        after_srv_confirm = self.get(f"{self.url}/{t_srv_first}")
+        self.assertEqual(after_srv_confirm["state"], "answered")
+        self.assertEqual(after_srv_confirm["display_result"], "verified_answer")
+        self.assertTrue(after_srv_confirm["verified_answer"])
+
+        # 3. Terminal stopped state is preserved and rejects non-matching confirmation.
+        t_stopped, _, _, event = self._usage_turn()
+        stopped_event = event | dict(
+            state="stopped",
+            steps=[*event["steps"][:2], step("model.request", 6, 24, "stopped")],
+        )
+        self.report(stopped_event)
+        self.assertEqual(
+            self.client.post(
+                self.url,
+                event | {"state": "answered", "display_result": "verified_answer"},
+                format="json",
+            ).status_code,
+            409,
+        )
+        stopped_item = self.get(f"{self.url}/{t_stopped}")
+        self.assertEqual(stopped_item["state"], "stopped")
+        self.assertIsNone(stopped_item["display_result"])
+        self.report(stopped_event | {"display_result": "stopped"})
+        self.assertEqual(self.get(f"{self.url}/{t_stopped}")["display_result"], "stopped")
+
+        # 4. Server-failed trace rejects late non-failed display confirmation.
+        t_srv_fail, body, headers, event = self._usage_turn()
+        self.trial.return_value.status_code = 502
+        self.assertEqual(
+            self.client.post(self.ask_url, body, format="json", **headers).status_code,
+            502,
+        )
+        self.trial.return_value.status_code = 200
+        self.report(event)
+        self.assertEqual(
+            self.client.post(
+                self.url,
+                event | {"display_result": "verified_answer"},
+                format="json",
+            ).status_code,
+            409,
+        )
+        srv_fail = self.get(f"{self.url}/{t_srv_fail}")
+        self.assertEqual(srv_fail["state"], "failed")
+        self.assertIsNone(srv_fail["display_result"])
+
+        # 5. Mismatched browser_steps are rejected with 409.
+        t_steps, _, _, event = self._usage_turn()
+        self.report(event)
+        self.assertEqual(
+            self.client.post(
+                self.url,
+                event
+                | {
+                    "display_result": "verified_answer",
+                    "elapsed_ms": 105,
+                    "steps": [
+                        *event["steps"][:2],
+                        step("model.request", 6, 99),
+                    ],
+                },
+                format="json",
+            ).status_code,
+            409,
+        )
+
+        # 6. Non-terminal state flips without matching verified corroboration return 409:
+        # 6a. Browser-only model turn (insufficient -> answered prose).
+        t_flip_model, _, _, event = self._usage_turn()
+        self.report(event)
+        self.assertEqual(
+            self.client.post(
+                self.url,
+                event | {"state": "answered", "display_result": "answered"},
+                format="json",
+            ).status_code,
+            409,
+        )
+        flip_model = self.get(f"{self.url}/{t_flip_model}")
+        self.assertEqual(flip_model["state"], "insufficient")
+        self.assertIsNone(flip_model["display_result"])
+
+        # 6b. Local turn (answered -> insufficient).
+        local_event = self.event | {"trace_id": uuid4().hex}
+        self.report(local_event)
+        self.assertEqual(
+            self.client.post(
+                self.url,
+                local_event | {"state": "insufficient", "display_result": "insufficient"},
+                format="json",
+            ).status_code,
+            409,
+        )
+        flip_local = self.get(f"{self.url}/{local_event['trace_id']}")
+        self.assertEqual(flip_local["state"], "answered")
+        self.assertIsNone(flip_local["display_result"])
+
+        # 6c. Server-first normal answer (server_state="answered", server_summary="none")
+        # rejects a conflicting plain-prose insufficient confirmation.
+        t_flip_srv, body, headers, event = self._usage_turn(
+            question="Explain why the call succeeded",
+            verdict="good",
+            reason="Call [1] completed cleanly.",
+        )
+        self.assertEqual(
+            self.client.post(self.ask_url, body, format="json", **headers).status_code,
+            200,
+        )
+        self.report(event | {"state": "answered"})
+        self.assertEqual(
+            self.client.post(
+                self.url,
+                event | {"state": "insufficient", "display_result": "insufficient"},
+                format="json",
+            ).status_code,
+            409,
+        )
+        flip_srv = self.get(f"{self.url}/{t_flip_srv}")
+        self.assertEqual(flip_srv["state"], "answered")
+        self.assertIsNone(flip_srv["display_result"])

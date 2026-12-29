@@ -4863,6 +4863,7 @@
       "failed": "Failed"
     },
     "verdictPending": "Pending server verdict",
+    "verdictNotRequested": "Model not requested",
     "modelVerdict": "Model verdict",
     "modelVerdictCue": "{{verdict}}",
     "displayedResult": "Displayed result",

@@ -140,7 +140,20 @@ async function projectApi(
 ) {
   const reports: Report[] = []
   const records: AssistantTrace[] = [...(options?.initialRecords ?? [])]
+  const serverMeta = options?.serverMeta ?? new Map<string, ServerTurnMeta>()
   const reads: URL[] = []
+  const recordServerTurn = (traceRecord: AssistantTrace) => {
+    if (traceRecord.server_state) {
+      serverMeta.set(traceRecord.trace_id, {
+        server_state: traceRecord.server_state,
+        server_summary: traceRecord.server_summary ?? null,
+      })
+    }
+    const existing = records.findIndex(
+      (r) => r.trace_id === traceRecord.trace_id
+    )
+    if (existing === -1) records.unshift(traceRecord)
+  }
   await page.route(new RegExp(project + "(?:[/?]|$)"), (route) => {
     const request = route.request()
     const url = new URL(request.url())
@@ -150,9 +163,10 @@ async function projectApi(
     if (request.method() === "POST" && url.pathname === project) {
       const report: Report = request.postDataJSON()
       reports.push(report)
-      records.unshift(
-        storedTrace(report, options?.serverMeta?.get(report.trace_id))
-      )
+      const merged = storedTrace(report, serverMeta.get(report.trace_id))
+      const existing = records.findIndex((r) => r.trace_id === report.trace_id)
+      if (existing === -1) records.unshift(merged)
+      else records[existing] = merged
       return ok({ trace_id: report.trace_id })
     }
     expect(request.method()).toBe("GET")
@@ -225,7 +239,7 @@ async function projectApi(
       verdicts,
     })
   })
-  return { reports, reads }
+  return { reports, reads, records, recordServerTurn }
 }
 
 test("unsaved turns keep their own traces and timeline inside the assistant", async ({
@@ -968,6 +982,50 @@ test("unconfirmed server-only, pending browser-first, conflicting, legacy, faile
       server_state: null,
       spans: [browserSpan],
     },
+    {
+      ...base,
+      trace_id: "99999999999999999999999999999999",
+      state: "failed",
+      server_state: "failed",
+      server_summary: null,
+      display_result: null,
+      verified_answer: false,
+      spans: [{ ...serverOnlySpan, state: "failed" }],
+    },
+    {
+      ...base,
+      trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      state: "failed",
+      server_state: "failed",
+      server_summary: null,
+      display_result: null,
+      verified_answer: false,
+      spans: [
+        { ...browserSpan, state: "failed" },
+        { ...serverOnlySpan, span_id: "0000000000000002", state: "failed" },
+      ],
+    },
+    {
+      ...base,
+      trace_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      state: "stopped",
+      server_state: null,
+      server_summary: null,
+      display_result: "stopped",
+      verified_answer: false,
+      spans: [
+        { ...browserSpan, state: "stopped" },
+        {
+          span_id: "0000000000000002",
+          parent_span_id: "0000000000000001",
+          name: "ava.analyze",
+          origin: "browser",
+          offset_ms: 0,
+          duration_ms: 12,
+          state: "stopped",
+        },
+      ],
+    },
   ]
   await projectApi(page, { initialRecords: seeded })
   await page.goto(businessUrl)
@@ -976,7 +1034,7 @@ test("unconfirmed server-only, pending browser-first, conflicting, legacy, faile
   await assistant.getByTestId("assistant-history-traces").click()
 
   const rows = assistant.getByTestId("assistant-trace-row")
-  await expect(rows).toHaveCount(8)
+  await expect(rows).toHaveCount(11)
   // None of these rows may be promoted or labeled as a verified answer.
   await expect(assistant).not.toContainText(
     uiText("en-US", "assistantTraces.displayBadge.verified_answer")
@@ -991,6 +1049,21 @@ test("unconfirmed server-only, pending browser-first, conflicting, legacy, faile
   )
   await expect(rowUnavailable).toContainText(
     uiText("en-US", "assistantTraces.verdict.insufficient")
+  )
+
+  // Server-only failure keeps Failed badge while flagging unconfirmed display.
+  const rowServerFailure = assistant.locator(
+    '[data-trace-id="99999999999999999999999999999999"]'
+  )
+  await expect(rowServerFailure).toHaveAttribute(
+    "data-display-result",
+    "browser_unconfirmed"
+  )
+  await expect(rowServerFailure).toContainText(
+    uiText("en-US", "traceAssistant.journal.failed")
+  )
+  await expect(rowServerFailure).toContainText(
+    uiText("en-US", "assistantTraces.displayCue.browser_unconfirmed")
   )
 
   const detail = assistant.getByTestId("assistant-trace-detail")
@@ -1023,14 +1096,51 @@ test("unconfirmed server-only, pending browser-first, conflicting, legacy, faile
       "77777777777777777777777777777777",
       "assistantTraces.displayDetail.verified_unavailable",
     ],
+    [
+      "99999999999999999999999999999999",
+      "assistantTraces.displayDetail.browser_unconfirmed",
+    ],
+    [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "assistantTraces.displayDetail.legacy_unrecorded",
+    ],
   ]
   for (const [id, detailKey] of checks) {
     await assistant.locator(`[data-trace-id="${id}"]`).click()
     await expect(detail).toContainText(uiText("en-US", detailKey))
+    if (id === "99999999999999999999999999999999") {
+      // Server-only failure preserves failed outcome and model verdict while showing unconfirmed display.
+      await expect(detail).toContainText(
+        uiText("en-US", "traceAssistant.journal.failed")
+      )
+      await expect(detail).toContainText(
+        uiText("en-US", "assistantTraces.verdictValue.failed")
+      )
+      await expect(
+        detail.getByTestId("assistant-trace-unconfirmed")
+      ).toBeVisible()
+    }
     await detail
       .getByRole("button", { name: uiText("en-US", "assistantTraces.back") })
       .click()
   }
+
+  // Early stop before model.request shows "Model not requested" instead of "Pending server verdict".
+  await assistant
+    .locator('[data-trace-id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]')
+    .click()
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.displayDetail.stopped")
+  )
+  await expect(detail).toContainText(
+    uiText("en-US", "assistantTraces.verdictNotRequested")
+  )
+  await expect(detail).not.toContainText(
+    uiText("en-US", "assistantTraces.verdictPending")
+  )
+  await detail
+    .getByRole("button", { name: uiText("en-US", "assistantTraces.back") })
+    .click()
 
   // Local trace omitting new optional fields must not render model-only facts.
   await assistant
@@ -1045,5 +1155,229 @@ test("unconfirmed server-only, pending browser-first, conflicting, legacy, faile
   await detail
     .getByRole("button", { name: uiText("en-US", "assistantTraces.back") })
     .click()
+  expect(fixture.unexpected).toEqual([])
+})
+
+test("a hidden model reply stays unconfirmed if left unviewed, and confirms once when returned to visible chat", async ({
+  page,
+}) => {
+  await prepare(page)
+  const fixture = await mcpPage(page, {
+    traceDetail: true,
+    navigate: false,
+    spacePermissions: [
+      "telemetry.trace.read",
+      "model_connection.read",
+      "diagnosis.execute",
+    ],
+  })
+  const { reports, recordServerTurn } = await projectApi(page)
+  const model = {
+    uuid: "connection-a",
+    space_uuid: "space-a",
+    name: "Trace review",
+    endpoint: "https://example.invalid/v1",
+    model_name: "review-model",
+    api_key_configured: true,
+    status: "available",
+  }
+  await page.route("**/spaces/space-a/diagnose/model-connections", (route) =>
+    route.fulfill({ json: { code: 0, data: { items: [model], total: 1 } } })
+  )
+
+  let releaseAsk: (() => void) | undefined
+  let askHold: Promise<void> = Promise.resolve()
+  let latestModelTraceId = ""
+  await page.route("**/spaces/space-a/trace-assistant/ask", async (route) => {
+    const req = route.request()
+    const payload = req.postDataJSON() as {
+      total_rows: number
+      rows: Array<{ ref: number; call_type?: string; tokens: number | null }>
+      summary: { tokens_count: number }
+    }
+    const traceId = req.headers()["x-ava-trace-id"]
+    const sessionId = req.headers()["x-ava-session-id"]
+    const turn = Number(req.headers()["x-ava-turn"] || "2")
+    latestModelTraceId = traceId
+    const modelRows = payload.rows.filter((r) => r.call_type === "model")
+    const reportedModels = modelRows.filter((r) => r.tokens !== null)
+    const unknownTypes = payload.rows.filter(
+      (r) => !r.call_type || r.call_type === "unknown"
+    ).length
+    // Server records its side of the turn once Django produces the token summary.
+    recordServerTurn({
+      trace_id: traceId,
+      session_id: sessionId,
+      turn,
+      created_at: new Date().toISOString(),
+      mode: "model",
+      scope: "spans",
+      topic: "tokens",
+      state: "insufficient",
+      server_state: "insufficient",
+      server_summary: "available",
+      display_result: null,
+      verified_answer: false,
+      total_rows: payload.total_rows,
+      sample_rows: payload.rows.length,
+      citation_count: 0,
+      elapsed_ms: 40,
+      attached: false,
+      version: "ava-v1",
+      source: "signoz",
+      spans: [
+        {
+          span_id: "0000000000000001",
+          parent_span_id: null,
+          name: "assistant.turn",
+          origin: "server",
+          offset_ms: 0,
+          duration_ms: 40,
+          state: "ok",
+        },
+        {
+          span_id: "0000000000000005",
+          parent_span_id: "0000000000000001",
+          name: "model.trial",
+          origin: "server",
+          offset_ms: 0,
+          duration_ms: 35,
+          state: "ok",
+        },
+        {
+          span_id: "0000000000000006",
+          parent_span_id: "0000000000000001",
+          name: "answer.validate",
+          origin: "server",
+          offset_ms: 35,
+          duration_ms: 5,
+          state: "ok",
+        },
+      ],
+    })
+    await askHold
+    return route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          supported: false,
+          answer: "Cannot confirm total tokens.",
+          token_summary: {
+            scope: "loaded",
+            total_rows: payload.total_rows,
+            measured_rows: payload.summary.tokens_count,
+            model_calls: modelRows.length,
+            reported_model_calls: reportedModels.length,
+            missing_model_calls: modelRows.length - reportedModels.length,
+            unknown_call_types: unknownTypes,
+            reported_model_tokens: 15,
+            subtotal_status: "available",
+          },
+        },
+      },
+    })
+  })
+
+  async function askBehindInspector() {
+    await page.goto(businessUrl)
+    const drawer = page.getByTestId("native-trace-detail")
+    await drawer.getByTestId("trace-assistant-open").click()
+    const assistant = drawer.getByTestId("trace-assistant")
+    await assistant.getByTestId("ask-errors").click()
+    await expect(assistant.getByTestId("assistant-view-trace")).toHaveCount(1)
+
+    const connection = assistant.getByTestId("trace-assistant-model")
+    await connection.selectOption(model.uuid)
+    askHold = new Promise<void>((resolve) => {
+      releaseAsk = resolve
+    })
+    const composer = assistant.locator("textarea")
+    await composer.fill("How many tokens were recorded in total?")
+    await composer.press("Enter")
+    await expect.poll(() => latestModelTraceId).not.toBe("")
+
+    // Open the first turn's execution inspector so the chat pane is hidden when the reply arrives.
+    await assistant.getByTestId("assistant-view-trace").first().click()
+    await expect(assistant.getByTestId("assistant-trace-detail")).toBeVisible()
+    const reportsBeforeRelease = reports.length
+    releaseAsk?.()
+
+    // Wait for the request to complete behind the inspector; QuestionHistory records the run
+    // once the response arrives (history button becomes enabled again).
+    await expect(assistant.getByTestId("question-history-open")).toBeEnabled()
+    // Browser must NOT have confirmed display while chat is hidden.
+    expect(reports).toHaveLength(reportsBeforeRelease)
+    return { assistant, modelTraceId: latestModelTraceId }
+  }
+
+  // Path 1: Reload directly from the inspector without viewing the reply -> counts 0.
+  const firstRun = await askBehindInspector()
+  await page.reload()
+  await openHistory(page)
+  const assistantAfterReload = page.getByTestId("trace-assistant")
+  await assistantAfterReload.getByTestId("assistant-history-traces").click()
+  await assistantAfterReload
+    .getByTestId("assistant-trace-state")
+    .selectOption("answered")
+  await assistantAfterReload
+    .getByTestId("assistant-trace-verdict")
+    .selectOption("insufficient")
+  await expect(
+    assistantAfterReload.getByTestId("assistant-trace-row")
+  ).toHaveCount(0)
+  await assistantAfterReload
+    .getByTestId("assistant-trace-state")
+    .selectOption("")
+  const unviewedRow = assistantAfterReload.locator(
+    `[data-trace-id="${firstRun.modelTraceId}"]`
+  )
+  await expect(unviewedRow).toHaveAttribute(
+    "data-display-result",
+    "browser_unconfirmed"
+  )
+
+  // Path 2: Return to visible chat -> confirms display once, even across repeated switches.
+  latestModelTraceId = ""
+  const secondRun = await askBehindInspector()
+  const { assistant } = secondRun
+  const countForSecond = () =>
+    reports.filter((r) => r.trace_id === secondRun.modelTraceId).length
+  expect(countForSecond()).toBe(0)
+
+  // Close the inspector and return to visible chat.
+  await assistant.getByTestId("question-history-open").click()
+  await expect(assistant.getByTestId("recorded-tokens")).toContainText(
+    "15 tokens"
+  )
+  await expect.poll(countForSecond).toBe(1)
+  expect(
+    reports.find((r) => r.trace_id === secondRun.modelTraceId)
+  ).toMatchObject({
+    mode: "model",
+    state: "insufficient",
+    display_result: "verified_answer",
+  })
+
+  // Repeatedly toggling away and back to visible chat must never duplicate display confirmation.
+  await assistant.getByTestId("question-history-open").click()
+  await expect(assistant.getByTestId("question-run")).toHaveCount(2)
+  await assistant.getByTestId("question-history-open").click()
+  await expect(assistant.getByTestId("recorded-tokens")).toBeVisible()
+  await assistant.getByTestId("question-history-open").click()
+  await assistant.getByTestId("assistant-history-traces").click()
+  expect(countForSecond()).toBe(1)
+
+  // Execution traces filter shows exactly 1 verified answer with original negative verdict.
+  await assistant.getByTestId("assistant-trace-state").selectOption("answered")
+  await assistant
+    .getByTestId("assistant-trace-verdict")
+    .selectOption("insufficient")
+  await expect(assistant.getByTestId("assistant-trace-row")).toHaveCount(1)
+  await expect(
+    assistant.locator(`[data-trace-id="${secondRun.modelTraceId}"]`)
+  ).toHaveAttribute("data-display-result", "verified_answer")
+  await expect(assistant.getByTestId("assistant-trace-counts")).toContainText(
+    "Verified despite negative verdict: 1"
+  )
   expect(fixture.unexpected).toEqual([])
 })

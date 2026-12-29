@@ -4863,6 +4863,7 @@
       "failed": "失敗"
     },
     "verdictPending": "サーバー判定待ち",
+    "verdictNotRequested": "モデル未呼び出し",
     "modelVerdict": "モデル判定",
     "modelVerdictCue": "{{verdict}}",
     "displayedResult": "表示結果",
