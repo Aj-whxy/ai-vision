@@ -190,6 +190,13 @@ def _string_attribute(attributes, key):
     return None
 
 
+def _has_attribute(attributes, key):
+    return any(
+        item.key == key and item.value.WhichOneof("value") is not None
+        for item in attributes
+    )
+
+
 def _number_attribute(attributes, key):
     """读取数值属性（openinference 的 llm.token_count.* 以 int_value 上报）。"""
     for item in attributes:
@@ -540,11 +547,14 @@ def _normalize_guardrails_span(span):
     而查询侧只读 span 属性，故把事件内容提升为 gen_ai.input/output.messages：
       - guardrails.request：user_message 事件 → gen_ai.input.messages（干净的原始用户输入）
       - LLM span：gen_ai.content.prompt/completion 事件 → gen_ai.input/output.messages
-    仅在对应属性缺失时写入，不覆盖其它来源已有的值。
+    仅在对应属性缺失且无原生 Langfuse I/O 时写入，不覆盖其它来源已有的值。
     """
     name = span.name or ""
     if name.startswith("guardrails."):
-        if not _string_attribute(span.attributes, "gen_ai.input.messages"):
+        if (
+            not _has_attribute(span.attributes, "gen_ai.input.messages")
+            and not _has_attribute(span.attributes, _INPUT_ATTRIBUTE)
+        ):
             content = _event_content(span, _GR_USER_MESSAGE_EVENTS)
             if content:
                 _set_attribute(
@@ -555,7 +565,10 @@ def _normalize_guardrails_span(span):
         return
 
     if _string_attribute(span.attributes, "gen_ai.request.model"):
-        if not _string_attribute(span.attributes, "gen_ai.input.messages"):
+        if (
+            not _has_attribute(span.attributes, "gen_ai.input.messages")
+            and not _has_attribute(span.attributes, _INPUT_ATTRIBUTE)
+        ):
             content = _event_content(span, _GR_LLM_PROMPT_EVENTS)
             if content:
                 _set_attribute(
@@ -563,7 +576,10 @@ def _normalize_guardrails_span(span):
                     "gen_ai.input.messages",
                     string_value=_normalize_messages(content) or content,
                 )
-        if not _string_attribute(span.attributes, "gen_ai.output.messages"):
+        if (
+            not _has_attribute(span.attributes, "gen_ai.output.messages")
+            and not _has_attribute(span.attributes, _OUTPUT_ATTRIBUTE)
+        ):
             content = _event_content(span, _GR_LLM_COMPLETION_EVENTS)
             if content:
                 _set_attribute(
@@ -581,11 +597,11 @@ def _apply_openinference_io(span):
     故在此提取可读内容补齐。仅在目标缺失时写入，不覆盖更精确的来源。
     """
     oi_input = _string_attribute(span.attributes, _OI_INPUT_VALUE)
-    has_langfuse_input = _string_attribute(span.attributes, _INPUT_ATTRIBUTE)
+    has_langfuse_input = _has_attribute(span.attributes, _INPUT_ATTRIBUTE)
     if (
         oi_input
         and not has_langfuse_input
-        and not _string_attribute(span.attributes, "gen_ai.input.messages")
+        and not _has_attribute(span.attributes, "gen_ai.input.messages")
     ):
         input_messages = _normalize_openinference_io(oi_input, field="input")
         if input_messages is not None:
@@ -597,7 +613,12 @@ def _apply_openinference_io(span):
             )
 
     oi_output = _string_attribute(span.attributes, _OI_OUTPUT_VALUE)
-    if oi_output and not _string_attribute(span.attributes, "gen_ai.output.messages"):
+    has_langfuse_output = _has_attribute(span.attributes, _OUTPUT_ATTRIBUTE)
+    if (
+        oi_output
+        and not has_langfuse_output
+        and not _has_attribute(span.attributes, "gen_ai.output.messages")
+    ):
         output_messages = _normalize_openinference_io(oi_output, field="output")
         if output_messages is not None:
             _set_missing_attribute(
@@ -844,24 +865,8 @@ def _normalize_langfuse_span(span, *, hermes_relay=False):
                 )
 
     if not is_embedding:
-        for source, target in (
-            (_INPUT_ATTRIBUTE, "gen_ai.input.messages"),
-            (_OUTPUT_ATTRIBUTE, "gen_ai.output.messages"),
-        ):
-            if is_generation:
-                messages = _normalize_messages(
-                    _string_attribute(span.attributes, source)
-                )
-                if messages is not None:
-                    if source == _OUTPUT_ATTRIBUTE:
-                        parsed = json.loads(messages)
-                        for message in parsed:
-                            if message.get("role") == "user":
-                                message["role"] = "assistant"
-                        messages = json.dumps(parsed, ensure_ascii=False)
-                    _set_missing_attribute(
-                        span.attributes, target, source=source, string_value=messages
-                    )
+        # Read paths resolve langfuse.observation.input/output on demand; avoid
+        # duplicating large I/O bodies into gen_ai.input/output.messages at ingest.
         _apply_openinference_io(span)
 
     tool_name = (
