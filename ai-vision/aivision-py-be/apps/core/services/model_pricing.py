@@ -674,22 +674,62 @@ def _parse_explain_time(params):
     if not isinstance(raw, str) or not raw.strip():
         raise PricingValidationError('at must be an explicit ISO timestamp with timezone or epoch milliseconds')
     text = raw.strip()
-    if text.isdigit():
-        ms = int(text)
-        if ms > _MAX_EPOCH_MS:
-            raise PricingValidationError('at must be a valid epoch millisecond timestamp')
-        seconds, millis = divmod(ms, 1000)
+    if text.isascii() and text.isdigit():
         try:
+            ms = int(text)
+            if ms > _MAX_EPOCH_MS:
+                raise OverflowError
+            seconds, millis = divmod(ms, 1000)
             return datetime.fromtimestamp(seconds, tz=UTC).replace(microsecond=millis * 1000), text
-        except (ValueError, OverflowError, OSError):
+        except (ValueError, TypeError, OverflowError, OSError):
             raise PricingValidationError('at must be a valid epoch millisecond timestamp') from None
     try:
         parsed = parse_datetime(text)
-    except (TypeError, ValueError):
-        parsed = None
-    if parsed is None or timezone.is_naive(parsed):
-        raise PricingValidationError('at must be an explicit ISO timestamp with timezone or epoch milliseconds')
-    return parsed.astimezone(UTC), text
+        if parsed is None or timezone.is_naive(parsed):
+            raise ValueError
+        return parsed.astimezone(UTC), text
+    except (TypeError, ValueError, OverflowError, OSError):
+        raise PricingValidationError('at must be an explicit ISO timestamp with timezone or epoch milliseconds') from None
+
+
+def space_rule_history(*, space, rules, params=None):
+    """Evaluate server-resolved history for all active Space rule groups in one pass."""
+    from apps.core.services.model_pricing_explain import explain_model_price
+
+    at_dt, _ = _parse_explain_time(params or {})
+    history_at = at_dt.isoformat()
+    if not rules:
+        return history_at, []
+
+    groups = {}
+    for rule in rules:
+        groups.setdefault((rule.provider, rule.model), {})[rule.uuid] = rule.gmt_create
+
+    prices = get_space_model_prices(space)
+    history = []
+    for provider, model in sorted(
+        groups, key=lambda item: (item[0].casefold(), item[1].casefold(), item[0], item[1])
+    ):
+        explained = explain_model_price(
+            provider=provider,
+            model=model,
+            prices=prices,
+            at=at_dt,
+            space_rule_meta=groups[provider, model],
+        )
+        history.append({
+            'provider': explained['provider'],
+            'model': explained['model'],
+            'requestedProvider': explained['requestedProvider'],
+            'requestedModel': explained['requestedModel'],
+            'at': explained['at'],
+            'valuationContext': explained['valuationContext'],
+            'hasInvalidPriceConfiguration': explained['hasInvalidPriceConfiguration'],
+            'resolution': explained['resolution'],
+            'savedVersions': explained['savedVersions'],
+            'intervals': explained['intervals'],
+        })
+    return history_at, history
 
 
 def explain_model_pricing(*, space, params):

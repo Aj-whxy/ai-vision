@@ -6539,7 +6539,9 @@
       "reasoning": "推論",
       "optional": "任意・個別料金なし",
       "hint": "入力にはキャッシュ、出力には推論を含みます。個別料金は該当部分を置き換え、二重加算しません。明示的な 0 に対応し、空欄は 0 とは扱いません。",
-      "displayTitle": "単価（{{currency}} / 100 万トークン）"
+      "displayTitle": "単価（{{currency}} / 100 万トークン）",
+      "displayTitlePer1K": "単価（{{currency}} / 1,000 トークン）",
+      "displayTitlePerTokens": "単価（{{currency}} / {{unitTokens}} トークン）"
     },
     "rules": {
       "title": "スペースの料金ルール",
@@ -6554,7 +6556,8 @@
       "versionCount_one": "{{count}} 件のバージョン",
       "versionCount_other": "{{count}} 件のバージョン",
       "effectiveInterval": "有効期間 [開始, 終了)",
-      "shadowedFromStart": "適用開始時点から優先度の高いルールにより上書き"
+      "shadowedFromStart": "適用開始時点から優先度の高いルールにより上書き",
+      "currentEffectiveExternal": "現在適用中：{{source}}"
     },
     "explain": {
       "title": "料金履歴と適用ルールの確認",

@@ -178,9 +178,16 @@ export default function ModelPricingContent({ spaceId }: { spaceId: string }) {
     },
   })
   const locale = i18n.resolvedLanguage || i18n.language
+  const summaryData = summary.data
   const ruleGroups = useMemo(
-    () => groupPricingRules(summary.data?.rules ?? []),
-    [summary.data?.rules]
+    () =>
+      groupPricingRules(summaryData?.rules ?? [], {
+        ruleHistory: summaryData?.ruleHistory,
+        now: summaryData?.historyAt
+          ? new Date(summaryData.historyAt)
+          : undefined,
+      }),
+    [summaryData]
   )
   const openExplain = (
     provider = "",
@@ -739,6 +746,80 @@ export default function ModelPricingContent({ spaceId }: { spaceId: string }) {
                           {t("modelPricing.explain.inspectHistory")}
                         </Button>
                       </div>
+                      {group.externalWinner && (
+                        <div
+                          data-pricing-external-winner={
+                            group.externalWinner.kind
+                          }
+                          className="space-y-1.5 border-b bg-muted/15 px-4 py-3 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Badge
+                                variant="outline"
+                                className={versionStatusBadgeClass(
+                                  group.externalWinner.origin === "catalog"
+                                    ? "fallback"
+                                    : "current"
+                                )}
+                              >
+                                {t(
+                                  `modelPricing.explain.versionStatuses.${
+                                    group.externalWinner.origin === "catalog"
+                                      ? "fallback"
+                                      : "current"
+                                  }`
+                                )}
+                              </Badge>
+                              <span className="font-medium text-foreground">
+                                {t(
+                                  "modelPricing.rules.currentEffectiveExternal",
+                                  {
+                                    source: t(
+                                      `modelPricing.explain.sources.${group.externalWinner.kind}`,
+                                      {
+                                        defaultValue: group.externalWinner.kind,
+                                      }
+                                    ),
+                                  }
+                                )}
+                              </span>
+                            </div>
+                            <span className="font-mono text-muted-foreground tabular-nums">
+                              {group.externalWinner.effectiveFrom
+                                ? formatTimestampWithOffset(
+                                    group.externalWinner.effectiveFrom,
+                                    locale
+                                  )
+                                : t(
+                                    "modelPricing.explain.noEffectiveDateCatalog"
+                                  )}
+                            </span>
+                          </div>
+                          {group.externalWinner.tariff ? (
+                            <TariffSummary
+                              tariff={group.externalWinner.tariff}
+                            />
+                          ) : (
+                            <RateSummary
+                              rates={group.externalWinner.rates}
+                              unitTokens={group.externalWinner.unitTokens}
+                              preserveUsd
+                            />
+                          )}
+                        </div>
+                      )}
+                      {group.hasInvalidPriceConfiguration && (
+                        <div
+                          data-pricing-group-invalid
+                          role="status"
+                          className="border-b bg-destructive/5 px-4 py-2.5 text-xs text-destructive"
+                        >
+                          {t(
+                            "modelPricing.reasons.invalid_price_configuration"
+                          )}
+                        </div>
+                      )}
                       <div className="overflow-x-auto">
                         <Table>
                           <TableHeader>
@@ -765,114 +846,174 @@ export default function ModelPricingContent({ spaceId }: { spaceId: string }) {
                               ({
                                 rule,
                                 status,
-                                effectiveInterval,
+                                effectiveIntervals,
+                                overriddenBy,
                                 overrideReason,
-                              }) => (
-                                <TableRow
-                                  key={rule.uuid}
-                                  data-rule-version-status={status}
-                                >
-                                  <TableCell className="max-w-80 min-w-40 py-3 whitespace-normal">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <p className="font-medium break-all">
-                                        {rule.model}
-                                      </p>
-                                      <Badge
-                                        variant="outline"
-                                        className={versionStatusBadgeClass(
-                                          status
-                                        )}
-                                      >
-                                        {t(
-                                          `modelPricing.explain.versionStatuses.${status}`
-                                        )}
-                                      </Badge>
-                                    </div>
-                                    <p className="mt-1 text-xs break-all text-muted-foreground">
-                                      {rule.provider}
-                                    </p>
-                                    {rule.catalogModel && (
-                                      <p className="mt-2 text-xs break-all text-muted-foreground">
-                                        {t("modelPricing.rule.selectedCatalog")}
-                                        : {rule.catalogProvider} /{" "}
-                                        {rule.catalogModel}
-                                      </p>
-                                    )}
-                                  </TableCell>
-                                  <TableCell className="text-xs whitespace-nowrap">
-                                    {t(`modelPricing.kinds.${rule.kind}`)}
-                                  </TableCell>
-                                  <TableCell className="min-w-48">
-                                    {rule.tariff ? (
-                                      <TariffSummary tariff={rule.tariff} />
-                                    ) : rule.kind === "subscription" ? (
-                                      <span className="text-muted-foreground">
-                                        —
-                                      </span>
-                                    ) : (
-                                      <RateSummary
-                                        rates={rule.rates}
-                                        preserveUsd
-                                      />
-                                    )}
-                                  </TableCell>
-                                  <TableCell className="min-w-52 py-3 text-xs whitespace-normal">
-                                    <p className="font-mono tabular-nums">
-                                      {effectiveInterval
-                                        ? formatHalfOpenInterval(
-                                            effectiveInterval.start,
-                                            effectiveInterval.end,
-                                            locale,
-                                            {
-                                              openStart: t(
-                                                "modelPricing.explain.openStart"
+                                unitTokens,
+                              }) => {
+                                const overrideLabel = overrideReason
+                                  ? overriddenBy
+                                    ? overriddenBy.effectiveFrom
+                                      ? t(
+                                          "modelPricing.explain.overriddenByDated",
+                                          {
+                                            winner: t(
+                                              `modelPricing.explain.sources.${overriddenBy.kind}`,
+                                              {
+                                                defaultValue: overriddenBy.kind,
+                                              }
+                                            ),
+                                            effectiveFrom:
+                                              formatTimestampWithOffset(
+                                                overriddenBy.effectiveFrom,
+                                                locale
                                               ),
-                                              openEnd: t(
-                                                "modelPricing.explain.openEnd"
-                                              ),
-                                            }
-                                          )
-                                        : formatTimestampWithOffset(
+                                            reason: t(
+                                              `modelPricing.explain.overrideReasons.${overrideReason}`,
+                                              { defaultValue: overrideReason }
+                                            ),
+                                          }
+                                        )
+                                      : t(
+                                          "modelPricing.explain.overriddenByUndated",
+                                          {
+                                            winner: t(
+                                              `modelPricing.explain.sources.${overriddenBy.kind}`,
+                                              {
+                                                defaultValue: overriddenBy.kind,
+                                              }
+                                            ),
+                                            reason: t(
+                                              `modelPricing.explain.overrideReasons.${overrideReason}`,
+                                              { defaultValue: overrideReason }
+                                            ),
+                                          }
+                                        )
+                                    : t(
+                                        `modelPricing.explain.overrideReasons.${overrideReason}`,
+                                        { defaultValue: overrideReason }
+                                      )
+                                  : null
+                                return (
+                                  <TableRow
+                                    key={rule.uuid}
+                                    data-rule-version-status={status}
+                                  >
+                                    <TableCell className="max-w-80 min-w-40 py-3 whitespace-normal">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <p className="font-medium break-all">
+                                          {rule.model}
+                                        </p>
+                                        <Badge
+                                          variant="outline"
+                                          className={versionStatusBadgeClass(
+                                            status
+                                          )}
+                                        >
+                                          {t(
+                                            `modelPricing.explain.versionStatuses.${status}`
+                                          )}
+                                        </Badge>
+                                      </div>
+                                      <p className="mt-1 text-xs break-all text-muted-foreground">
+                                        {rule.provider}
+                                      </p>
+                                      {rule.catalogModel && (
+                                        <p className="mt-2 text-xs break-all text-muted-foreground">
+                                          {t(
+                                            "modelPricing.rule.selectedCatalog"
+                                          )}
+                                          : {rule.catalogProvider} /{" "}
+                                          {rule.catalogModel}
+                                        </p>
+                                      )}
+                                    </TableCell>
+                                    <TableCell className="text-xs whitespace-nowrap">
+                                      {t(`modelPricing.kinds.${rule.kind}`)}
+                                    </TableCell>
+                                    <TableCell className="min-w-48">
+                                      {rule.tariff ? (
+                                        <TariffSummary tariff={rule.tariff} />
+                                      ) : rule.kind === "subscription" ? (
+                                        <span className="text-muted-foreground">
+                                          —
+                                        </span>
+                                      ) : (
+                                        <RateSummary
+                                          rates={rule.rates}
+                                          unitTokens={unitTokens}
+                                          preserveUsd
+                                        />
+                                      )}
+                                    </TableCell>
+                                    <TableCell className="min-w-52 py-3 text-xs whitespace-normal">
+                                      {effectiveIntervals.length > 0 ? (
+                                        <div className="space-y-1 font-mono tabular-nums">
+                                          {effectiveIntervals.map(
+                                            (interval, idx) => (
+                                              <p
+                                                key={`${interval.start ?? "s"}-${interval.end ?? "e"}-${idx}`}
+                                              >
+                                                {formatHalfOpenInterval(
+                                                  interval.start,
+                                                  interval.end,
+                                                  locale,
+                                                  {
+                                                    openStart: t(
+                                                      "modelPricing.explain.openStart"
+                                                    ),
+                                                    openEnd: t(
+                                                      "modelPricing.explain.openEnd"
+                                                    ),
+                                                  }
+                                                )}
+                                              </p>
+                                            )
+                                          )}
+                                        </div>
+                                      ) : (
+                                        <p className="font-mono tabular-nums">
+                                          {formatTimestampWithOffset(
                                             rule.effectiveFrom,
                                             locale
                                           )}
-                                    </p>
-                                    {!effectiveInterval ? (
-                                      <p className="mt-1 text-muted-foreground">
-                                        {t(
-                                          "modelPricing.rules.shadowedFromStart"
-                                        )}
-                                      </p>
-                                    ) : overrideReason ? (
-                                      <p className="mt-1 text-muted-foreground">
-                                        {t(
-                                          `modelPricing.explain.overrideReasons.${overrideReason}`
-                                        )}
-                                      </p>
-                                    ) : null}
-                                  </TableCell>
-                                  <TableCell className="text-right">
-                                    <Button
-                                      variant="ghost"
-                                      size="icon"
-                                      aria-label={t(
-                                        "modelPricing.rules.deleteLabel",
-                                        {
-                                          model: rule.model,
-                                        }
+                                        </p>
                                       )}
-                                      disabled={!canManage}
-                                      onClick={() => {
-                                        remove.reset()
-                                        rememberFocus()
-                                        setDeleting(rule)
-                                      }}
-                                    >
-                                      <Trash2 className="size-4" />
-                                    </Button>
-                                  </TableCell>
-                                </TableRow>
-                              )
+                                      {overrideLabel ? (
+                                        <p className="mt-1 text-muted-foreground">
+                                          {overrideLabel}
+                                        </p>
+                                      ) : effectiveIntervals.length === 0 ? (
+                                        <p className="mt-1 text-muted-foreground">
+                                          {t(
+                                            "modelPricing.rules.shadowedFromStart"
+                                          )}
+                                        </p>
+                                      ) : null}
+                                    </TableCell>
+                                    <TableCell className="text-right">
+                                      <Button
+                                        variant="ghost"
+                                        size="icon"
+                                        aria-label={t(
+                                          "modelPricing.rules.deleteLabel",
+                                          {
+                                            model: rule.model,
+                                          }
+                                        )}
+                                        disabled={!canManage}
+                                        onClick={() => {
+                                          remove.reset()
+                                          rememberFocus()
+                                          setDeleting(rule)
+                                        }}
+                                      >
+                                        <Trash2 className="size-4" />
+                                      </Button>
+                                    </TableCell>
+                                  </TableRow>
+                                )
+                              }
                             )}
                           </TableBody>
                         </Table>

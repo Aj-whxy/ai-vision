@@ -192,7 +192,13 @@ class ModelPricingExplainApiTests(TestCase):
             {"provider": "supplier-a", "model": "atlas-v1", "at": "2026-12-01T00:00:00"},
             {"provider": "supplier-a", "model": "atlas-v1", "at": "2026-12-01"},
             {"provider": "supplier-a", "model": "atlas-v1", "at": "not-a-timestamp"},
+            {"provider": "supplier-a", "model": "atlas-v1", "at": "\u00b2"},
+            {"provider": "supplier-a", "model": "atlas-v1", "at": "\u0660"},
+            {"provider": "supplier-a", "model": "atlas-v1", "at": "0001-01-01T00:00:00+08:00"},
+            {"provider": "supplier-a", "model": "atlas-v1", "at": "9999-12-31T23:59:59-08:00"},
+            {"provider": "supplier-a", "model": "atlas-v1", "at": "253402300800000"},
             {"provider": "supplier-a", "model": "atlas-v1", "at": "99999999999999999999"},
+            {"provider": "supplier-a", "model": "atlas-v1", "at": "-1"},
             {"provider": "supplier-a", "model": "atlas-v1", "billingMode": ""},
             {"provider": "supplier-a", "model": "atlas-v1", "billingMode": "invoice"},
             {"provider": "supplier-a", "model": "atlas-v1", "extra": "1"},
@@ -805,6 +811,254 @@ class ModelPricingExplainApiTests(TestCase):
 
         # Confirm explain endpoint is strictly read-only (no new rules written).
         self.assertEqual(ModelPricingRule.objects.filter(space=self.space, gmt_deleted__isnull=True).count(), 0)
+
+    def test_simultaneous_manual_and_reference_keep_highest_priority_tier_on_interval(self):
+        pricing.store_catalog(_catalog_fixture())
+        manual_rule = self._create_rule(
+            provider="supplier-a",
+            model="simultaneous-v1",
+            kind="manual",
+            effectiveFrom="2026-11-01T00:00:00Z",
+            rates={"input": "1.231", "output": "2.462"},
+        )
+        ref_rule = self._create_rule(
+            provider="supplier-a",
+            model="simultaneous-v1",
+            kind="reference",
+            effectiveFrom="2026-11-01T00:00:00Z",
+            catalogProvider="openai",
+            catalogModel="gpt-4o",
+        )
+        data = self._explain(
+            provider="supplier-a",
+            model="simultaneous-v1",
+            at="2026-11-15T00:00:00Z",
+        )
+        self.assertEqual(data["resolution"]["status"], "matched")
+        self.assertEqual(data["resolution"]["uuid"], manual_rule["uuid"])
+        self.assertEqual(data["resolution"]["explanationCode"], "highest_priority_tier")
+        self.assertEqual(len(data["intervals"]), 2)
+        self.assertEqual(data["intervals"][0]["status"], "unknown")
+        self.assertEqual(data["intervals"][0]["reason"], "price_not_effective")
+        self.assertEqual(data["intervals"][1]["status"], "matched")
+        self.assertEqual(data["intervals"][1]["uuid"], manual_rule["uuid"])
+        self.assertEqual(data["intervals"][1]["explanationCode"], "highest_priority_tier")
+        self.assertEqual(data["intervals"][1]["transitionReason"], "highest_priority_tier")
+        by_uuid = {v["uuid"]: v for v in data["savedVersions"]}
+        self.assertEqual(by_uuid[manual_rule["uuid"]]["status"], "current")
+        self.assertEqual(by_uuid[ref_rule["uuid"]]["status"], "shadowed")
+        self.assertEqual(by_uuid[ref_rule["uuid"]]["overrideReason"], "higher_priority_tier")
+        self.assertEqual(by_uuid[ref_rule["uuid"]]["overriddenBy"]["uuid"], manual_rule["uuid"])
+
+    def test_incomplete_legacy_tariff_matches_usage_invalid_price_configuration(self):
+        incomplete_tariffs = [
+            {
+                "currency": "USD",
+                "rates": {"input": {"price": "2"}, "output": {"price": "4"}},
+            },
+            {
+                "currency": "USD",
+                "usdPerCurrencyUnit": "1",
+                "discount": "1",
+                "rates": {
+                    "input": {"price": "2", "per": "1000000"},
+                    "output": {"price": "4", "per": "1000000"},
+                },
+            },
+            {
+                "currency": "USD",
+                "usdPerCurrencyUnit": "1",
+                "discount": "1",
+                "rates": {
+                    "input": {"price": "2"},
+                    "output": {"price": "4", "per": "1000000"},
+                },
+                "overrides": [],
+            },
+            {
+                "currency": "USD",
+                "usdPerCurrencyUnit": "1",
+                "discount": "1",
+                "rates": {
+                    "input": {"price": "2", "per": "1000000"},
+                    "output": {"price": "4", "per": "1000000"},
+                },
+                "overrides": [
+                    {
+                        "when": {"aboveInputTokens": 500},
+                        "rates": {"input": {"price": "3"}},
+                    }
+                ],
+            },
+        ]
+        for index, tariff in enumerate(incomplete_tariffs):
+            legacy = [
+                {
+                    "provider": "supplier-a",
+                    "model": "bad-tariff-model",
+                    "version": f"legacy-tariff-{index}",
+                    "effectiveFrom": "2026-11-01T00:00:00Z",
+                    "currency": "USD",
+                    "tariff": tariff,
+                }
+            ]
+            with self.subTest(index=index), override_settings(AIVISION_MODEL_PRICES=legacy):
+                data = self._explain(
+                    provider="supplier-a",
+                    model="bad-tariff-model",
+                    at="2026-11-15T00:00:00Z",
+                )
+                self.assertTrue(data["hasInvalidPriceConfiguration"])
+                self.assertEqual(data["resolution"]["status"], "unknown")
+                self.assertEqual(data["resolution"]["reason"], "invalid_price_configuration")
+                self.assertEqual(data["resolution"]["explanationCode"], "invalid_price_configuration")
+                self.assertIsNone(data["resolution"]["tariff"])
+                self.assertEqual(len(data["savedVersions"]), 1)
+                self.assertTrue(data["savedVersions"][0]["invalid"])
+                self.assertEqual(
+                    data["savedVersions"][0]["invalidReason"], "invalid_price_configuration"
+                )
+                self.assertIsNone(data["savedVersions"][0]["tariff"])
+                self._assert_matches_usage_cost(
+                    provider="supplier-a",
+                    model="bad-tariff-model",
+                    at="2026-11-15T00:00:00Z",
+                    explain_data=data,
+                )
+
+    @override_settings(
+        AIVISION_MODEL_PRICES=[
+            {
+                "provider": "supplier-a",
+                "model": "legacy-vs-alias",
+                "version": "legacy-1k",
+                "effectiveFrom": "2026-10-01T00:00:00Z",
+                "currency": "USD",
+                "unitTokens": 1000,
+                "input": "1.231",
+                "output": "2.462",
+            }
+        ]
+    )
+    def test_batch_space_rule_history_single_pass_across_tiers_and_validation(self):
+        # Empty rules returns empty ruleHistory without loading price book
+        with patch.object(
+            pricing, "get_space_model_prices", wraps=pricing.get_space_model_prices
+        ) as load_prices:
+            empty_resp = self.client.get(self.base)
+            self.assertEqual(empty_resp.status_code, 200, empty_resp.data)
+            self.assertEqual(empty_resp.data["data"]["ruleHistory"], [])
+            self.assertIsNotNone(empty_resp.data["data"]["historyAt"])
+            self.assertEqual(load_prices.call_count, 0)
+
+        # Invalid or out-of-range `at` on base endpoint returns 400
+        for bad_at in ("\u00b2", "0001-01-01T00:00:00+08:00", "9999-12-31T23:59:59-08:00", "253402300800000"):
+            with self.subTest(bad_at=bad_at):
+                resp = self.client.get(self.base, {"at": bad_at})
+                self.assertEqual(resp.status_code, 400, resp.data)
+
+        pricing.store_catalog(_catalog_fixture())
+        # (a) Supported catalog (2.0) outranks saved reference (2.5)
+        ref_supported = self._create_rule(
+            provider="supplier-a",
+            model="mixed-model",
+            kind="reference",
+            effectiveFrom="2026-11-01T00:00:00Z",
+            catalogProvider="openai",
+            catalogModel="gpt-4o",
+        )
+        # (b) Unsupported catalog falls back to saved reference (2.5)
+        ref_unsupported = self._create_rule(
+            provider="supplier-a",
+            model="unsupported-cat",
+            kind="reference",
+            effectiveFrom="2026-11-01T00:00:00Z",
+            catalogProvider="openai",
+            catalogModel="gpt-4o",
+        )
+        # (c) Legacy price (unitTokens=1000, 1.231) outranks saved alias
+        alias_rule = self._create_rule(
+            provider="supplier-a",
+            model="legacy-vs-alias",
+            kind="alias",
+            effectiveFrom="2026-11-01T00:00:00Z",
+            catalogProvider="supplier-a",
+            catalogModel="mixed-model",
+        )
+
+        with patch.object(
+            pricing, "get_space_model_prices", wraps=pricing.get_space_model_prices
+        ) as load_prices:
+            response = self.client.get(self.base, {"at": "2026-11-15T00:00:00Z"})
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(load_prices.call_count, 1)
+
+        payload = response.data["data"]
+        self.assertEqual(payload["historyAt"], "2026-11-15T00:00:00+00:00")
+        by_group = {
+            (entry["requestedProvider"], entry["requestedModel"]): entry
+            for entry in payload["ruleHistory"]
+        }
+        self.assertEqual(
+            set(by_group),
+            {
+                ("supplier-a", "mixed-model"),
+                ("supplier-a", "unsupported-cat"),
+                ("supplier-a", "legacy-vs-alias"),
+            },
+        )
+
+        # (a) Supported catalog beats reference
+        cat_group = by_group["supplier-a", "mixed-model"]
+        self.assertEqual(cat_group["resolution"]["status"], "matched")
+        self.assertEqual(cat_group["resolution"]["matchedRule"]["kind"], "catalog")
+        self.assertEqual(cat_group["resolution"]["rates"]["input"], "2.0")
+        self.assertEqual(cat_group["resolution"]["unitTokens"], 1000000)
+        cat_versions = {v["kind"]: v for v in cat_group["savedVersions"]}
+        self.assertEqual(cat_versions["catalog"]["status"], "fallback")
+        self.assertEqual(cat_versions["reference"]["uuid"], ref_supported["uuid"])
+        self.assertEqual(cat_versions["reference"]["status"], "shadowed")
+        self.assertEqual(cat_versions["reference"]["overrideReason"], "higher_priority_tier")
+        self.assertEqual(cat_versions["reference"]["overriddenBy"]["kind"], "catalog")
+        self.assertEqual(len(cat_group["intervals"]), 1)
+        self.assertEqual(cat_group["intervals"][0]["matchedRule"]["kind"], "catalog")
+
+        # (b) Unsupported catalog falls back to saved reference
+        unsup_group = by_group["supplier-a", "unsupported-cat"]
+        self.assertEqual(unsup_group["resolution"]["status"], "matched")
+        self.assertEqual(unsup_group["resolution"]["uuid"], ref_unsupported["uuid"])
+        self.assertEqual(
+            unsup_group["resolution"]["explanationCode"],
+            "reference_overrides_unsupported_catalog",
+        )
+        unsup_versions = {v["kind"]: v for v in unsup_group["savedVersions"]}
+        self.assertEqual(unsup_versions["reference"]["status"], "current")
+        self.assertEqual(unsup_versions["catalog"]["status"], "shadowed")
+        self.assertEqual(
+            unsup_versions["catalog"]["overrideReason"],
+            "reference_overrides_unsupported_catalog",
+        )
+        self.assertEqual(len(unsup_group["intervals"]), 2)
+        self.assertEqual(
+            unsup_group["intervals"][1]["transitionReason"],
+            "reference_overrides_unsupported_catalog",
+        )
+
+        # (c) Legacy price (unitTokens=1000) outranks saved alias
+        legacy_group = by_group["supplier-a", "legacy-vs-alias"]
+        self.assertEqual(legacy_group["resolution"]["status"], "matched")
+        self.assertEqual(legacy_group["resolution"]["matchedRule"]["kind"], "legacy")
+        self.assertEqual(legacy_group["resolution"]["rates"]["input"], "1.231")
+        self.assertEqual(legacy_group["resolution"]["unitTokens"], 1000)
+        legacy_versions = {v["kind"]: v for v in legacy_group["savedVersions"]}
+        self.assertEqual(legacy_versions["legacy"]["status"], "current")
+        self.assertEqual(legacy_versions["legacy"]["unitTokens"], 1000)
+        self.assertEqual(legacy_versions["alias"]["uuid"], alias_rule["uuid"])
+        self.assertEqual(legacy_versions["alias"]["status"], "shadowed")
+        self.assertEqual(legacy_versions["alias"]["overrideReason"], "higher_priority_tier")
+        self.assertEqual(legacy_versions["alias"]["overriddenBy"]["kind"], "legacy")
+        self.assertEqual(legacy_group["intervals"][1]["unitTokens"], 1000)
+        self.assertEqual(legacy_group["intervals"][1]["matchedRule"]["kind"], "legacy")
 
 
 class ModelPricingExplainDirectSemanticsTests(SimpleTestCase):

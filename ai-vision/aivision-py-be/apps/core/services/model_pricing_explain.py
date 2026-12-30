@@ -85,12 +85,37 @@ def _unit_tokens(value: Any) -> int | None:
     return int(number)
 
 
+def _validate_stored_tariff(raw: Any) -> dict[str, Any]:
+    """Verify a stored tariff has every normalized field required by calculate_tariff."""
+    if not isinstance(raw, dict):
+        raise TariffError("Tariff must be an object")
+    required_top = {"currency", "usdPerCurrencyUnit", "discount", "rates", "overrides"}
+    if not required_top <= raw.keys():
+        raise TariffError("Stored tariff is missing required normalized fields")
+    if not isinstance(raw["rates"], dict) or any(
+        not isinstance(rate, dict) or "per" not in rate
+        for rate in raw["rates"].values()
+    ):
+        raise TariffError("Stored tariff rates require explicit price and per fields")
+    if not isinstance(raw["overrides"], list) or any(
+        not isinstance(override, dict)
+        or not isinstance(override.get("rates"), dict)
+        or any(
+            not isinstance(rate, dict) or "per" not in rate
+            for rate in override["rates"].values()
+        )
+        for override in raw["overrides"]
+    ):
+        raise TariffError("Stored tariff overrides require explicit price and per fields")
+    return normalize_tariff(raw)
+
+
 def _validate_selected_rule(item: Mapping[str, Any]) -> tuple[str | None, str | None]:
     if item.get("unsupportedReason"):
         return str(item["unsupportedReason"]), "unsupported_rule"
     if "tariff" in item:
         try:
-            normalize_tariff(_thaw_price(item["tariff"]))
+            _validate_stored_tariff(_thaw_price(item["tariff"]))
         except (TariffError, TypeError, ValueError, KeyError):
             return "invalid_price_configuration", "invalid_price_configuration"
         return None, None
@@ -114,7 +139,7 @@ def _entry_invalid_reason(item: Mapping[str, Any]) -> str | None:
         return None
     if "tariff" in item:
         try:
-            normalize_tariff(_thaw_price(item["tariff"]))
+            _validate_stored_tariff(_thaw_price(item["tariff"]))
         except (TariffError, TypeError, ValueError, KeyError):
             return "invalid_price_configuration"
         return None
@@ -192,7 +217,7 @@ def _build_rule_entry(
         currency = "USD"
     elif "tariff" in item:
         raw_tariff = _thaw_price(item["tariff"])
-        if isinstance(raw_tariff, dict):
+        if invalid_reason is None and isinstance(raw_tariff, dict):
             tariff = raw_tariff
             if isinstance(raw_tariff.get("currency"), str):
                 currency = raw_tariff["currency"]
@@ -756,7 +781,7 @@ def _transition_reason(previous: Mapping[str, Any], current: Mapping[str, Any]) 
     if current["explanationCode"] == "reference_overrides_unsupported_catalog":
         return "reference_overrides_unsupported_catalog"
     if previous["status"] == "unknown" and previous["reason"] == "price_not_effective":
-        return "only_effective_rule"
+        return current["explanationCode"]
     prev_rule = previous["matchedRule"] or (
         previous["competingRules"][0] if previous["competingRules"] else None
     )

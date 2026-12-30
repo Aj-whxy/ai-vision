@@ -6539,7 +6539,9 @@
       "reasoning": "Reasoning",
       "optional": "Optional; no separate rate",
       "hint": "Input includes cache; output includes reasoning. Separate rates replace those portions without double counting. Explicit 0 is supported; blank does not mean 0.",
-      "displayTitle": "Rates ({{currency}} / 1M tokens)"
+      "displayTitle": "Rates ({{currency}} / 1M tokens)",
+      "displayTitlePer1K": "Rates ({{currency}} / 1,000 tokens)",
+      "displayTitlePerTokens": "Rates ({{currency}} / {{unitTokens}} tokens)"
     },
     "rules": {
       "title": "Space pricing rules",
@@ -6554,7 +6556,8 @@
       "versionCount_one": "{{count}} version",
       "versionCount_other": "{{count}} versions",
       "effectiveInterval": "Effective interval [start, end)",
-      "shadowedFromStart": "Shadowed from start by a higher-priority rule"
+      "shadowedFromStart": "Shadowed from start by a higher-priority rule",
+      "currentEffectiveExternal": "Currently effective: {{source}}"
     },
     "explain": {
       "title": "Price history and effective rule lookup",

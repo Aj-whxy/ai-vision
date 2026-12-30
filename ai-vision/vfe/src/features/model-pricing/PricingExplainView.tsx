@@ -15,8 +15,9 @@ import { versionStatusBadgeClass } from "./ruleGrouping"
 import {
   formatHalfOpenInterval,
   formatTimestampWithOffset,
+  preservePricingInstant,
   resolveLocalDateTimeInput,
-  toLocalDateTimeInputValue,
+  type PreservedPricingInstant,
 } from "./timeFormat"
 import type {
   ModelPricingExplain,
@@ -53,15 +54,32 @@ function resolutionStatusBadgeClass(status: PricingExplainStatus): string {
 function PricingSourceRates({
   rates,
   tariff,
+  unitTokens,
   isSubscription,
+  invalid,
+  invalidReason,
   expandedTariff = true,
 }: {
   rates?: Partial<PricingRates> | null
   tariff?: PricingExplainRuleEntry["tariff"] | null
+  unitTokens?: number | null
   isSubscription?: boolean
+  invalid?: boolean
+  invalidReason?: string | null
   expandedTariff?: boolean
 }) {
   const { t } = useTranslation()
+  if (invalid) {
+    return (
+      <span className="text-xs text-destructive">
+        {invalidReason
+          ? t(`modelPricing.reasons.${invalidReason}`, {
+              defaultValue: invalidReason,
+            })
+          : t("modelPricing.reasons.invalid_price_configuration")}
+      </span>
+    )
+  }
   if (tariff) {
     return <TariffSummary tariff={tariff} expanded={expandedTariff} />
   }
@@ -73,7 +91,7 @@ function PricingSourceRates({
     )
   }
   if (hasAnyRate(rates)) {
-    return <RateSummary rates={rates!} preserveUsd />
+    return <RateSummary rates={rates!} unitTokens={unitTokens} preserveUsd />
   }
   return <span className="text-xs text-muted-foreground">—</span>
 }
@@ -299,7 +317,9 @@ function ExplainResultBody({ data }: { data: ModelPricingExplain }) {
           resolution.matchedRule) && (
           <div className="space-y-3 border-t pt-3">
             <ExplainRuleMeta
-              pricingSource={resolution.pricingSource}
+              pricingSource={
+                resolution.matchedRule?.kind ?? resolution.pricingSource
+              }
               valuationBasis={resolution.valuationBasis}
               effectiveFrom={resolution.effectiveFrom}
               version={resolution.version}
@@ -313,6 +333,11 @@ function ExplainResultBody({ data }: { data: ModelPricingExplain }) {
                 <PricingSourceRates
                   rates={resolution.rates}
                   tariff={resolution.tariff}
+                  unitTokens={
+                    resolution.unitTokens ?? resolution.matchedRule?.unitTokens
+                  }
+                  invalid={resolution.matchedRule?.invalid}
+                  invalidReason={resolution.matchedRule?.invalidReason}
                   expandedTariff
                 />
               </div>
@@ -350,6 +375,7 @@ function ExplainResultBody({ data }: { data: ModelPricingExplain }) {
                   {hasAnyRate(resolution.listPriceEquivalent.rates) && (
                     <RateSummary
                       rates={resolution.listPriceEquivalent.rates}
+                      unitTokens={resolution.listPriceEquivalent.unitTokens}
                       preserveUsd
                     />
                   )}
@@ -410,7 +436,10 @@ function ExplainResultBody({ data }: { data: ModelPricingExplain }) {
                     <PricingSourceRates
                       rates={rule.rates}
                       tariff={rule.tariff}
+                      unitTokens={rule.unitTokens}
                       isSubscription={rule.kind === "subscription"}
+                      invalid={rule.invalid}
+                      invalidReason={rule.invalidReason}
                     />
                   </li>
                 ))}
@@ -483,11 +512,13 @@ function ExplainResultBody({ data }: { data: ModelPricingExplain }) {
                     </Badge>
                   </div>
                 </div>
-                {interval.pricingSource && (
+                {(interval.matchedRule?.kind ?? interval.pricingSource) && (
                   <p className="text-muted-foreground">
                     {t("modelPricing.rules.kind")}:{" "}
                     <span className="font-medium text-foreground">
-                      {describeKind(interval.pricingSource)}
+                      {describeKind(
+                        interval.matchedRule?.kind ?? interval.pricingSource!
+                      )}
                     </span>
                     {interval.valuationBasis && (
                       <span>
@@ -504,6 +535,11 @@ function ExplainResultBody({ data }: { data: ModelPricingExplain }) {
                   <PricingSourceRates
                     rates={interval.rates}
                     tariff={interval.tariff}
+                    unitTokens={
+                      interval.unitTokens ?? interval.matchedRule?.unitTokens
+                    }
+                    invalid={interval.matchedRule?.invalid}
+                    invalidReason={interval.matchedRule?.invalidReason}
                     expandedTariff
                   />
                 )}
@@ -607,7 +643,10 @@ function ExplainResultBody({ data }: { data: ModelPricingExplain }) {
                   <PricingSourceRates
                     rates={version.rates}
                     tariff={version.tariff}
+                    unitTokens={version.unitTokens}
                     isSubscription={version.kind === "subscription"}
+                    invalid={version.invalid}
+                    invalidReason={version.invalidReason}
                     expandedTariff
                   />
                   {version.catalogModel && (
@@ -626,15 +665,6 @@ function ExplainResultBody({ data }: { data: ModelPricingExplain }) {
                       className="rounded-md bg-muted/40 px-2.5 py-1.5 text-muted-foreground"
                     >
                       {overrideText}
-                    </p>
-                  )}
-                  {version.invalid && (
-                    <p className="text-destructive">
-                      {version.invalidReason
-                        ? t(`modelPricing.reasons.${version.invalidReason}`, {
-                            defaultValue: version.invalidReason,
-                          })
-                        : t("modelPricing.reasons.invalid_price_configuration")}
                     </p>
                   )}
                   {version.unsupportedReason && (
@@ -688,50 +718,29 @@ export function PricingExplainPanel({
   const panelRef = useRef<HTMLDivElement>(null)
   const [provider, setProvider] = useState(initialProvider)
   const [model, setModel] = useState(initialModel)
-  const [initialTimeState] = useState(() => {
-    if (initialAt) {
-      return {
-        input: toLocalDateTimeInputValue(initialAt),
-        atParam: initialAt,
-      }
-    }
-    const now = new Date()
-    now.setSeconds(0, 0)
-    const input = toLocalDateTimeInputValue(now)
-    return {
-      input,
-      atParam: resolveLocalDateTimeInput(input)?.iso ?? now.toISOString(),
-    }
-  })
-  const [atInput, setAtInput] = useState(initialTimeState.input)
-  const [atEdited, setAtEdited] = useState(false)
+  const [preservedInstant, setPreservedInstant] =
+    useState<PreservedPricingInstant | null>(() =>
+      preservePricingInstant(initialAt ?? new Date())
+    )
+  const [atInput, setAtInput] = useState(() => preservedInstant?.input ?? "")
   const [billingMode, setBillingMode] =
     useState<BillingModeOption>(initialBillingMode)
 
-  const initialParams = useMemo<ExplainModelPricingParams | null>(() => {
-    if (!autoSubmit || !initialProvider.trim() || !initialModel.trim()) {
-      return null
-    }
-    return {
-      provider: initialProvider.trim(),
-      model: initialModel.trim(),
-      at: initialTimeState.atParam,
-      ...(initialBillingMode ? { billingMode: initialBillingMode } : {}),
-      ...(responseModel && responseModel !== initialModel.trim()
-        ? { responseModel }
-        : {}),
-    }
-  }, [
-    autoSubmit,
-    initialBillingMode,
-    initialModel,
-    initialProvider,
-    initialTimeState.atParam,
-    responseModel,
-  ])
-
   const [submitted, setSubmitted] = useState<ExplainModelPricingParams | null>(
-    initialParams
+    () => {
+      if (!autoSubmit || !initialProvider.trim() || !initialModel.trim()) {
+        return null
+      }
+      return {
+        provider: initialProvider.trim(),
+        model: initialModel.trim(),
+        ...(preservedInstant ? { at: preservedInstant.iso } : {}),
+        ...(initialBillingMode ? { billingMode: initialBillingMode } : {}),
+        ...(responseModel && responseModel !== initialModel.trim()
+          ? { responseModel }
+          : {}),
+      }
+    }
   )
 
   useEffect(() => {
@@ -743,13 +752,20 @@ export function PricingExplainPanel({
     }
   }, [scrollIntoViewOnMount])
 
-  const resolvedAt = useMemo(
-    () => (atInput.trim() ? resolveLocalDateTimeInput(atInput) : null),
-    [atInput]
+  const parsedInputAt = useMemo(
+    () =>
+      preservedInstant === null && atInput.trim()
+        ? resolveLocalDateTimeInput(atInput)
+        : null,
+    [preservedInstant, atInput]
   )
-  const invalidAt = atInput.trim().length > 0 && resolvedAt === null
+  const activeAt = preservedInstant ?? parsedInputAt
+  const invalidAt =
+    preservedInstant === null &&
+    atInput.trim().length > 0 &&
+    parsedInputAt === null
   const canSubmit = Boolean(
-    provider.trim() && model.trim() && !invalidAt && Boolean(resolvedAt)
+    provider.trim() && model.trim() && !invalidAt && Boolean(activeAt)
   )
 
   const explainQuery = useQuery({
@@ -760,10 +776,9 @@ export function PricingExplainPanel({
   })
 
   const runLookup = () => {
-    if (!canSubmit) return
+    if (!canSubmit || !activeAt) return
     const trimmedProvider = provider.trim()
     const trimmedModel = model.trim()
-    const atParam = !atEdited && initialAt ? initialAt : resolvedAt!.iso
     const matchesInitialIdentity =
       trimmedProvider === initialProvider.trim() &&
       trimmedModel === initialModel.trim()
@@ -774,7 +789,7 @@ export function PricingExplainPanel({
     setSubmitted({
       provider: trimmedProvider,
       model: trimmedModel,
-      at: atParam,
+      at: activeAt.iso,
       ...(billingMode ? { billingMode } : {}),
       ...(scopedResponseModel ? { responseModel: scopedResponseModel } : {}),
     })
@@ -857,13 +872,13 @@ export function PricingExplainPanel({
               <PricingLabel htmlFor="pricing-explain-at">
                 {t("modelPricing.explain.atLabel")}
               </PricingLabel>
-              {resolvedAt && (
+              {activeAt && (
                 <Badge
                   variant="secondary"
                   data-pricing-explain-offset
                   className="font-mono text-[11px] font-normal"
                 >
-                  {resolvedAt.offset}
+                  {activeAt.offset}
                 </Badge>
               )}
             </div>
@@ -874,7 +889,7 @@ export function PricingExplainPanel({
                 step="1"
                 value={atInput}
                 onChange={(event) => {
-                  setAtEdited(true)
+                  setPreservedInstant(null)
                   setAtInput(event.target.value)
                 }}
                 className="w-full min-w-0 sm:flex-1"
@@ -885,10 +900,9 @@ export function PricingExplainPanel({
                 size="sm"
                 className="self-start sm:self-auto"
                 onClick={() => {
-                  setAtEdited(true)
-                  const now = new Date()
-                  now.setSeconds(0, 0)
-                  setAtInput(toLocalDateTimeInputValue(now))
+                  const next = preservePricingInstant(new Date())
+                  setPreservedInstant(next)
+                  setAtInput(next?.input ?? "")
                 }}
               >
                 <Clock className="size-3.5" />
@@ -897,7 +911,7 @@ export function PricingExplainPanel({
             </div>
             <p className="text-xs text-muted-foreground">
               {t("modelPricing.explain.atHint", {
-                offset: resolvedAt?.offset ?? "UTC",
+                offset: activeAt?.offset ?? "UTC",
               })}
             </p>
             {invalidAt && (

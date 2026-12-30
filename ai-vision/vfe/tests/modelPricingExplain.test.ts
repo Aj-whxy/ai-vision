@@ -7,6 +7,7 @@ import {
   formatTimestampWithOffset,
   formatUtcOffsetAt,
   isInstantInHalfOpenInterval,
+  preservePricingInstant,
   resolveLocalDateTimeInput,
   toExactUtcIso,
   toLocalDateTimeInputValue,
@@ -19,6 +20,8 @@ import { groupPricingRules } from "../src/features/model-pricing/ruleGrouping.ts
 import type {
   CostCoverage,
   PricingRule,
+  PricingRuleGroupHistory,
+  PricingTariff,
 } from "../src/features/model-pricing/types.ts"
 import type { OTelSpan } from "../src/components/traces-otel/types.ts"
 import { nativeUiHarness, uiElements } from "./nativeUiHarness.ts"
@@ -605,4 +608,587 @@ test("SpanPricingExplanation prefixes converted non-USD currency amounts with â‰
   const usdHtml = renderFor(false)
   assert.match(usdHtml, /USD 0\.01/)
   assert.doesNotMatch(usdHtml, /â‰ˆ USD/)
+})
+
+test("preservePricingInstant keeps exact seconds and DST repeated-hour offsets without reparsing", () => {
+  withTimezone("Asia/Shanghai", () => {
+    const midMinute = preservePricingInstant(new Date("2026-11-30T16:00:45Z"))
+    assert.deepEqual(midMinute, {
+      iso: "2026-12-01T00:00:45+08:00",
+      offset: "UTC+8",
+      input: "2026-12-01T00:00:45",
+    })
+  })
+
+  withTimezone("America/New_York", () => {
+    // 2026-11-01 01:30:10 occurs twice in America/New_York: first EDT (UTC-4), then EST (UTC-5).
+    const first = preservePricingInstant(new Date("2026-11-01T05:30:10Z"))
+    const second = preservePricingInstant(new Date("2026-11-01T06:30:10Z"))
+    assert.deepEqual(first, {
+      iso: "2026-11-01T01:30:10-04:00",
+      offset: "UTC-4",
+      input: "2026-11-01T01:30:10",
+    })
+    assert.deepEqual(second, {
+      iso: "2026-11-01T01:30:10-05:00",
+      offset: "UTC-5",
+      input: "2026-11-01T01:30:10",
+    })
+
+    const explicitSecond = preservePricingInstant("2026-11-01T01:30:10-05:00")
+    assert.deepEqual(explicitSecond, {
+      iso: "2026-11-01T01:30:10-05:00",
+      offset: "UTC-5",
+      input: "2026-11-01T01:30:10",
+    })
+
+    const utcSecond = preservePricingInstant("2026-11-01T06:30:10Z")
+    assert.deepEqual(utcSecond, {
+      iso: "2026-11-01T06:30:10Z",
+      offset: "UTC-5",
+      input: "2026-11-01T01:30:10",
+    })
+
+    const nanoSecond = preservePricingInstant("1793514610000000000")
+    assert.deepEqual(nanoSecond, {
+      iso: "2026-11-01T06:30:10Z",
+      offset: "UTC-5",
+      input: "2026-11-01T01:30:10",
+    })
+  })
+})
+
+test("RateSummary pairs exact decimal rates with explicit unitTokens (1K, 1M, custom)", () => {
+  const { renderToStaticMarkup } = require("react-dom/server") as {
+    renderToStaticMarkup: (element: unknown) => string
+  }
+  const { createElement } = require("react") as typeof import("react")
+  const { RateSummary } = nativeUiHarness({
+    "react-i18next": {
+      useTranslation: () => ({
+        t: (key: string, values: Record<string, unknown> = {}) =>
+          `${key} ${Object.entries(values)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(" ")}`.trim(),
+        i18n: { language: "en-US" },
+      }),
+    },
+    "./PricingCurrency": {
+      usePricingCurrency: () => ({
+        currency: "USD",
+        setting: "auto",
+        status: "ready",
+        canManage: false,
+        readableSpaceId: "space-a",
+        pending: false,
+        error: false,
+        setCurrency: () => {},
+        sync: async () => {},
+        format: (amount: string | null | undefined) => ({
+          amount: amount ?? null,
+          currency: "USD",
+          converted: false,
+        }),
+      }),
+    },
+  }).load<{
+    RateSummary: (props: {
+      rates: { input?: string | null; output?: string | null }
+      unitTokens?: number | null
+      preserveUsd?: boolean
+    }) => unknown
+  }>("features/model-pricing/PricingRuleForm.tsx")
+
+  const per1kHtml = renderToStaticMarkup(
+    createElement(RateSummary, {
+      rates: { input: "1.231", output: "2.462" },
+      unitTokens: 1000,
+      preserveUsd: true,
+    })
+  )
+  assert.match(per1kHtml, /modelPricing\.rates\.displayTitlePer1K/)
+  assert.match(per1kHtml, /1\.231/)
+  assert.match(per1kHtml, /2\.462/)
+
+  const per1mHtml = renderToStaticMarkup(
+    createElement(RateSummary, {
+      rates: { input: "1.231" },
+      unitTokens: 1_000_000,
+      preserveUsd: true,
+    })
+  )
+  assert.match(per1mHtml, /modelPricing\.rates\.displayTitle\b/)
+  assert.match(per1mHtml, /1\.231/)
+
+  const customUnitHtml = renderToStaticMarkup(
+    createElement(RateSummary, {
+      rates: { input: "1.231" },
+      unitTokens: 10_000,
+      preserveUsd: true,
+    })
+  )
+  assert.match(customUnitHtml, /modelPricing\.rates\.displayTitlePerTokens/)
+  assert.match(customUnitHtml, /unitTokens=10,000/)
+  assert.match(customUnitHtml, /1\.231/)
+})
+
+test("TariffSummary renders incomplete legacy tariffs safely without throwing", () => {
+  const { renderToStaticMarkup } = require("react-dom/server") as {
+    renderToStaticMarkup: (element: unknown) => string
+  }
+  const { createElement } = require("react") as typeof import("react")
+  const { TariffSummary } = nativeUiHarness({
+    "react-i18next": {
+      useTranslation: () => ({
+        t: (key: string) => key,
+        i18n: { language: "en-US" },
+      }),
+    },
+  }).load<{
+    TariffSummary: (props: {
+      tariff: PricingTariff
+      expanded?: boolean
+    }) => unknown
+  }>("features/model-pricing/PricingRuleImport.tsx")
+
+  const missingOverridesAndPer = {
+    currency: "USD",
+    rates: { input: { price: "1.2" } },
+  } as unknown as PricingTariff
+  const invalidHtml = renderToStaticMarkup(
+    createElement(TariffSummary, {
+      tariff: missingOverridesAndPer,
+      expanded: true,
+    })
+  )
+  assert.match(
+    invalidHtml,
+    /modelPricing\.reasons\.invalid_price_configuration/
+  )
+
+  const missingOverridesOnly = {
+    currency: "CNY",
+    rates: { input: { price: "1.2345", per: "1000000" } },
+  } as unknown as PricingTariff
+  const safeHtml = renderToStaticMarkup(
+    createElement(TariffSummary, {
+      tariff: missingOverridesOnly,
+      expanded: true,
+    })
+  )
+  assert.match(safeHtml, /1\.2345 \/ 1000000/)
+})
+
+test("groupPricingRules applies server-resolved ruleHistory for catalog and legacy precedence", () => {
+  const novStart = "2026-10-31T16:00:00+00:00"
+  const rules: PricingRule[] = [
+    {
+      uuid: "ref-shadowed-by-catalog",
+      version: "ref-shadowed-by-catalog",
+      provider: "openai",
+      model: "gpt-4.1",
+      kind: "reference",
+      effectiveFrom: novStart,
+      rates: { input: "2.5", output: "10" },
+      catalogProvider: "openai",
+      catalogModel: "gpt-4.1",
+      active: true,
+      createdAt: "2026-10-01T00:00:00Z",
+    },
+    {
+      uuid: "ref-beats-unsupported-catalog",
+      version: "ref-beats-unsupported-catalog",
+      provider: "anthropic",
+      model: "claude-special",
+      kind: "reference",
+      effectiveFrom: novStart,
+      rates: { input: "2.5", output: "10" },
+      catalogProvider: "anthropic",
+      catalogModel: "claude-3-7",
+      active: true,
+      createdAt: "2026-10-01T00:00:00Z",
+    },
+    {
+      uuid: "alias-shadowed-by-legacy",
+      version: "alias-shadowed-by-legacy",
+      provider: "supplier-legacy",
+      model: "legacy-1k",
+      kind: "alias",
+      effectiveFrom: novStart,
+      rates: { input: "1.231", output: "2.462" },
+      catalogProvider: "openai",
+      catalogModel: "gpt-4.1",
+      active: true,
+      createdAt: "2026-10-01T00:00:00Z",
+    },
+  ]
+
+  const catalogWinner = {
+    id: "catalog:snap:openai/gpt-4.1",
+    uuid: null,
+    version: "snap:openai/gpt-4.1",
+    origin: "catalog" as const,
+    kind: "catalog" as const,
+    pricingSource: "catalog",
+    valuationBasis: "current_catalog" as const,
+    priority: 200,
+    currency: "USD",
+    unitTokens: 1_000_000,
+    rates: { input: "2.0", output: "8.0" },
+    tariff: null,
+    estimateListPrice: false,
+    effectiveFrom: null,
+    createdAt: null,
+    catalogProvider: "openai",
+    catalogModel: "gpt-4.1",
+    catalogSnapshot: "snap-1",
+    unsupportedReason: null,
+    invalid: false,
+    invalidReason: null,
+  }
+  const legacyWinner = {
+    id: "legacy:supplier-legacy/legacy-1k:1",
+    uuid: null,
+    version: "legacy-v1",
+    origin: "legacy" as const,
+    kind: "legacy" as const,
+    pricingSource: "manual",
+    valuationBasis: "effective_price" as const,
+    priority: 350,
+    currency: "USD",
+    unitTokens: 1000,
+    rates: { input: "1.231", output: "2.462" },
+    tariff: null,
+    estimateListPrice: false,
+    effectiveFrom: novStart,
+    createdAt: null,
+    catalogProvider: null,
+    catalogModel: null,
+    catalogSnapshot: null,
+    unsupportedReason: null,
+    invalid: false,
+    invalidReason: null,
+  }
+  const refActive = {
+    id: "space_rule:ref-beats-unsupported-catalog",
+    uuid: "ref-beats-unsupported-catalog",
+    version: "ref-beats-unsupported-catalog",
+    origin: "space_rule" as const,
+    kind: "reference" as const,
+    pricingSource: "reference",
+    valuationBasis: "effective_price" as const,
+    priority: 100,
+    currency: "USD",
+    unitTokens: 1_000_000,
+    rates: { input: "2.5", output: "10" },
+    tariff: null,
+    estimateListPrice: false,
+    effectiveFrom: novStart,
+    createdAt: "2026-10-01T00:00:00Z",
+    catalogProvider: "anthropic",
+    catalogModel: "claude-3-7",
+    catalogSnapshot: "snap-1",
+    unsupportedReason: null,
+    invalid: false,
+    invalidReason: null,
+  }
+
+  const ruleHistory: PricingRuleGroupHistory[] = [
+    {
+      requestedProvider: "openai",
+      requestedModel: "gpt-4.1",
+      at: "2026-11-15T00:00:00+00:00",
+      valuationContext: "current_configuration",
+      hasInvalidPriceConfiguration: false,
+      resolution: {
+        status: "matched",
+        reason: null,
+        explanationCode: "highest_priority_tier",
+        why: {
+          code: "highest_priority_tier",
+          summary: "Supported catalog outranks reference estimate.",
+          winningPriority: 200,
+          winningEffectiveFrom: null,
+          bypassedUnsupportedCatalog: null,
+          shadowedCount: 1,
+          competingCount: 0,
+        },
+        billingMode: null,
+        pricingSource: "catalog",
+        valuationBasis: "current_catalog",
+        effectiveFrom: null,
+        version: catalogWinner.version,
+        uuid: null,
+        currency: "USD",
+        unitTokens: 1_000_000,
+        rates: catalogWinner.rates,
+        tariff: null,
+        catalogProvider: "openai",
+        catalogModel: "gpt-4.1",
+        catalogSnapshot: "snap-1",
+        matchedRule: catalogWinner,
+        competingRules: [],
+        listPriceEquivalent: null,
+      },
+      savedVersions: [
+        {
+          ...catalogWinner,
+          status: "fallback",
+          isSelected: true,
+          isCompeting: false,
+          overriddenBy: null,
+          overrideReason: null,
+        },
+        {
+          ...refActive,
+          id: "space_rule:ref-shadowed-by-catalog",
+          uuid: "ref-shadowed-by-catalog",
+          version: "ref-shadowed-by-catalog",
+          status: "shadowed",
+          isSelected: false,
+          isCompeting: false,
+          overriddenBy: {
+            id: catalogWinner.id,
+            uuid: null,
+            version: catalogWinner.version,
+            kind: "catalog",
+            pricingSource: "catalog",
+            priority: 200,
+            effectiveFrom: null,
+          },
+          overrideReason: "higher_priority_tier",
+        },
+      ],
+      intervals: [
+        {
+          start: null,
+          end: null,
+          containsSelectedAt: true,
+          status: "matched",
+          reason: null,
+          explanationCode: "highest_priority_tier",
+          transitionReason: "highest_priority_tier",
+          pricingSource: "catalog",
+          valuationBasis: "current_catalog",
+          effectiveFrom: null,
+          version: catalogWinner.version,
+          uuid: null,
+          currency: "USD",
+          unitTokens: 1_000_000,
+          rates: catalogWinner.rates,
+          tariff: null,
+          catalogProvider: "openai",
+          catalogModel: "gpt-4.1",
+          catalogSnapshot: "snap-1",
+          matchedRule: catalogWinner,
+          competingRules: [],
+        },
+      ],
+    },
+    {
+      requestedProvider: "anthropic",
+      requestedModel: "claude-special",
+      at: "2026-11-15T00:00:00+00:00",
+      valuationContext: "current_configuration",
+      hasInvalidPriceConfiguration: false,
+      resolution: {
+        status: "matched",
+        reason: null,
+        explanationCode: "reference_overrides_unsupported_catalog",
+        why: {
+          code: "reference_overrides_unsupported_catalog",
+          summary: "Reference estimate replaces unsupported catalog entry.",
+          winningPriority: 100,
+          winningEffectiveFrom: novStart,
+          bypassedUnsupportedCatalog: null,
+          shadowedCount: 1,
+          competingCount: 0,
+        },
+        billingMode: null,
+        pricingSource: "reference",
+        valuationBasis: "effective_price",
+        effectiveFrom: novStart,
+        version: refActive.version,
+        uuid: refActive.uuid,
+        currency: "USD",
+        unitTokens: 1_000_000,
+        rates: refActive.rates,
+        tariff: null,
+        catalogProvider: "anthropic",
+        catalogModel: "claude-3-7",
+        catalogSnapshot: "snap-1",
+        matchedRule: refActive,
+        competingRules: [],
+        listPriceEquivalent: null,
+      },
+      savedVersions: [
+        {
+          ...refActive,
+          status: "current",
+          isSelected: true,
+          isCompeting: false,
+          overriddenBy: null,
+          overrideReason: null,
+        },
+      ],
+      intervals: [
+        {
+          start: novStart,
+          end: null,
+          containsSelectedAt: true,
+          status: "matched",
+          reason: null,
+          explanationCode: "reference_overrides_unsupported_catalog",
+          transitionReason: "reference_overrides_unsupported_catalog",
+          pricingSource: "reference",
+          valuationBasis: "effective_price",
+          effectiveFrom: novStart,
+          version: refActive.version,
+          uuid: refActive.uuid,
+          currency: "USD",
+          unitTokens: 1_000_000,
+          rates: refActive.rates,
+          tariff: null,
+          catalogProvider: "anthropic",
+          catalogModel: "claude-3-7",
+          catalogSnapshot: "snap-1",
+          matchedRule: refActive,
+          competingRules: [],
+        },
+      ],
+    },
+    {
+      requestedProvider: "supplier-legacy",
+      requestedModel: "legacy-1k",
+      at: "2026-11-15T00:00:00+00:00",
+      valuationContext: "current_configuration",
+      hasInvalidPriceConfiguration: true,
+      resolution: {
+        status: "matched",
+        reason: null,
+        explanationCode: "highest_priority_tier",
+        why: {
+          code: "highest_priority_tier",
+          summary: "Legacy price outranks Space alias.",
+          winningPriority: 350,
+          winningEffectiveFrom: novStart,
+          bypassedUnsupportedCatalog: null,
+          shadowedCount: 1,
+          competingCount: 0,
+        },
+        billingMode: null,
+        pricingSource: "manual",
+        valuationBasis: "effective_price",
+        effectiveFrom: novStart,
+        version: legacyWinner.version,
+        uuid: null,
+        currency: "USD",
+        unitTokens: 1000,
+        rates: legacyWinner.rates,
+        tariff: null,
+        catalogProvider: null,
+        catalogModel: null,
+        catalogSnapshot: null,
+        matchedRule: legacyWinner,
+        competingRules: [],
+        listPriceEquivalent: null,
+      },
+      savedVersions: [
+        {
+          ...legacyWinner,
+          status: "current",
+          isSelected: true,
+          isCompeting: false,
+          overriddenBy: null,
+          overrideReason: null,
+        },
+        {
+          id: "space_rule:alias-shadowed-by-legacy",
+          uuid: "alias-shadowed-by-legacy",
+          version: "alias-shadowed-by-legacy",
+          origin: "space_rule",
+          kind: "alias",
+          pricingSource: "alias",
+          valuationBasis: "effective_price",
+          priority: 300,
+          currency: "USD",
+          unitTokens: 1_000_000,
+          rates: { input: "1.231", output: "2.462" },
+          tariff: null,
+          estimateListPrice: false,
+          effectiveFrom: novStart,
+          createdAt: "2026-10-01T00:00:00Z",
+          catalogProvider: "openai",
+          catalogModel: "gpt-4.1",
+          catalogSnapshot: "snap-1",
+          unsupportedReason: null,
+          invalid: false,
+          invalidReason: null,
+          status: "shadowed",
+          isSelected: false,
+          isCompeting: false,
+          overriddenBy: {
+            id: legacyWinner.id,
+            uuid: null,
+            version: legacyWinner.version,
+            kind: "legacy",
+            pricingSource: "manual",
+            priority: 350,
+            effectiveFrom: novStart,
+          },
+          overrideReason: "higher_priority_tier",
+        },
+      ],
+      intervals: [
+        {
+          start: novStart,
+          end: null,
+          containsSelectedAt: true,
+          status: "matched",
+          reason: null,
+          explanationCode: "highest_priority_tier",
+          transitionReason: "highest_priority_tier",
+          pricingSource: "manual",
+          valuationBasis: "effective_price",
+          effectiveFrom: novStart,
+          version: legacyWinner.version,
+          uuid: null,
+          currency: "USD",
+          unitTokens: 1000,
+          rates: legacyWinner.rates,
+          tariff: null,
+          catalogProvider: null,
+          catalogModel: null,
+          catalogSnapshot: null,
+          matchedRule: legacyWinner,
+          competingRules: [],
+        },
+      ],
+    },
+  ]
+
+  const grouped = groupPricingRules(rules, { ruleHistory })
+  assert.equal(grouped.length, 3)
+
+  const [catalogGroup, refFallbackGroup, legacyGroup] = grouped
+  assert.equal(catalogGroup.externalWinner?.origin, "catalog")
+  assert.equal(catalogGroup.externalWinner?.rates?.input, "2.0")
+  assert.equal(catalogGroup.versions[0].status, "shadowed")
+  assert.equal(catalogGroup.versions[0].overrideReason, "higher_priority_tier")
+  assert.equal(catalogGroup.versions[0].overriddenBy?.kind, "catalog")
+  assert.deepEqual(catalogGroup.versions[0].effectiveIntervals, [])
+
+  assert.equal(refFallbackGroup.externalWinner, null)
+  assert.equal(refFallbackGroup.versions[0].status, "current")
+  assert.deepEqual(refFallbackGroup.versions[0].effectiveIntervals, [
+    { start: novStart, end: null },
+  ])
+
+  assert.equal(legacyGroup.externalWinner?.origin, "legacy")
+  assert.equal(legacyGroup.externalWinner?.kind, "legacy")
+  assert.equal(legacyGroup.externalWinner?.unitTokens, 1000)
+  assert.equal(legacyGroup.hasInvalidPriceConfiguration, true)
+  assert.equal(legacyGroup.versions[0].status, "shadowed")
+  assert.equal(legacyGroup.versions[0].overriddenBy?.kind, "legacy")
+  assert.equal(legacyGroup.versions[0].unitTokens, 1_000_000)
 })

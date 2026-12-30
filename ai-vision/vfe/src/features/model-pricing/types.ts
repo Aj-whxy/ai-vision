@@ -95,6 +95,8 @@ export interface PricingSummary {
   catalog: CatalogStatus
   rules: PricingRule[]
   canManage: boolean
+  historyAt?: string
+  ruleHistory?: PricingRuleGroupHistory[]
 }
 export interface PricingInventory {
   from: number
@@ -275,6 +277,19 @@ export interface PricingExplainInterval {
   catalogSnapshot: string | null
   matchedRule: PricingExplainRuleEntry | null
   competingRules: PricingExplainRuleEntry[]
+}
+
+export interface PricingRuleGroupHistory {
+  provider: string | null
+  model: string | null
+  requestedProvider: string
+  requestedModel: string
+  at: string
+  valuationContext: "current_configuration"
+  hasInvalidPriceConfiguration: boolean
+  resolution: PricingExplainResolution
+  savedVersions: PricingExplainSavedVersion[]
+  intervals: PricingExplainInterval[]
 }
 
 export interface ModelPricingExplain {

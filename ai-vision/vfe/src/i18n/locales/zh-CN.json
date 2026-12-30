@@ -6525,7 +6525,9 @@
       "reasoning": "推理",
       "optional": "可选，留空表示无单独价格",
       "hint": "输入包含缓存，输出包含推理。单独价格会替换对应部分，不会重复相加。支持明确的 0，留空不表示 0。",
-      "displayTitle": "单价（{{currency}} / 百万 Token）"
+      "displayTitle": "单价（{{currency}} / 百万 Token）",
+      "displayTitlePer1K": "单价（{{currency}} / 千 Token）",
+      "displayTitlePerTokens": "单价（{{currency}} / {{unitTokens}} Token）"
     },
     "rules": {
       "title": "空间定价规则",
@@ -6540,7 +6542,8 @@
       "versionCount_one": "{{count}} 个版本",
       "versionCount_other": "{{count}} 个版本",
       "effectiveInterval": "生效区间 [开始, 结束)",
-      "shadowedFromStart": "自生效时间起已被更高优先级规则覆盖"
+      "shadowedFromStart": "自生效时间起已被更高优先级规则覆盖",
+      "currentEffectiveExternal": "当前生效：{{source}}"
     },
     "explain": {
       "title": "价格历史与生效规则查询",

@@ -551,7 +551,7 @@ The authenticated API base is
 
 | Method and suffix | Behavior |
 | --- | --- |
-| `GET` base | Catalog status, active Space rules, management capability |
+| `GET` base | Catalog status, active Space rules, server-resolved group history (`historyAt`, `ruleHistory`; optional `at`), and management capability |
 | `GET /catalog` | Search provider/model candidates; reference search must be explicit |
 | `POST /sync` | Refresh shared catalog; optional `source=auto\|api\|repository` and repository `revision`; administrator only |
 | `POST /rules` | Create an immutable effective rule version; administrator only |

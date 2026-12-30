@@ -147,6 +147,43 @@ export interface LocalDateTimeResolution {
   date: Date
 }
 
+export interface PreservedPricingInstant {
+  /** Exact ISO timestamp sent to the explain endpoint (never truncated or reparsed). */
+  iso: string
+  /** Browser-local UTC offset at this exact epoch instant (DST-accurate even during repeated hours). */
+  offset: string
+  /** Display value for <input type="datetime-local" step="1">. */
+  input: string
+}
+
+/**
+ * Capture an unambiguous Date or explicit timestamp string without truncating
+ * seconds or reparsing ambiguous local wall-clock text across a DST rollback.
+ */
+export function preservePricingInstant(
+  value: Date | string | null | undefined
+): PreservedPricingInstant | null {
+  if (!value) return null
+  if (value instanceof Date) {
+    if (!Number.isFinite(value.getTime())) return null
+    return {
+      iso: formatIsoWithLocalOffset(value),
+      offset: formatUtcOffsetAt(value),
+      input: toLocalDateTimeInputValue(value),
+    }
+  }
+  const date = parsePricingInstant(value)
+  if (!date) return null
+  const trimmed = value.trim()
+  return {
+    iso: /^\d+$/.test(trimmed)
+      ? (toExactUtcIso(trimmed) ?? formatIsoWithLocalOffset(date))
+      : trimmed,
+    offset: formatUtcOffsetAt(date),
+    input: toLocalDateTimeInputValue(date),
+  }
+}
+
 /** Resolve a browser-local datetime-local input to an explicit offset-bearing ISO timestamp. */
 export function resolveLocalDateTimeInput(
   value: string
