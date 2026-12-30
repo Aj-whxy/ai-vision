@@ -551,13 +551,14 @@ The authenticated API base is
 
 | Method and suffix | Behavior |
 | --- | --- |
-| `GET` base | Catalog status, active Space rules, management capability |
+| `GET` base | Catalog status, active Space rules, server-resolved group history (`historyAt`, `ruleHistory`; optional `at`), and management capability |
 | `GET /catalog` | Search provider/model candidates; reference search must be explicit |
 | `POST /sync` | Refresh shared catalog; optional `source=auto\|api\|repository` and repository `revision`; administrator only |
 | `POST /rules` | Create an immutable effective rule version; administrator only |
 | `POST /rules/import` | Atomic administrator-only import or preview, with `{format, document, preview}` |
 | `DELETE /rules/{uuid}` | Deactivate a rule within this Space; administrator only |
 | `GET /inventory` | Model-level native cost evidence for explicit `from`/`to` bounds |
+| `GET /explain` | Read-only effective rule resolution, saved versions, and half-open `[start, end)` intervals for `(provider, model)` at an optional timestamp and billing mode; Space members (`MODEL_PRICING_READ`) |
 | `GET /exchange-rates` | Current dated public FX snapshot and refresh capability; Space members |
 | `POST /exchange-rates/sync` | Explicit bounded ECB refresh, no body options; administrator only |
 

@@ -251,6 +251,48 @@ def _unattributed_cost(attrs, usage, *, model, provider, observed_at):
     return result
 
 
+def _prices_valid(prices):
+    return isinstance(prices, (list, tuple)) and (
+        prices.valid if isinstance(prices, IndexedModelPrices)
+        else all(isinstance(item, dict) for item in prices)
+    )
+
+
+def _lookup_candidates(provider, model, prices):
+    if isinstance(prices, IndexedModelPrices):
+        return list(prices.candidates(provider, model))
+    if isinstance(prices, (list, tuple)) and isinstance(provider, str) and isinstance(model, str):
+        return [
+            item for item in prices
+            if _metered_price(item) and item.get("provider") == provider and item.get("model") == model
+        ]
+    return []
+
+
+def _price_rank(item):
+    return (
+        item.get("pricingPriority", 350),
+        _price_time(item.get("effectiveFrom")) or datetime.min.replace(tzinfo=timezone.utc),
+    )
+
+
+def _select_subscription_marker(markers, observed_at):
+    if any(_price_time(item.get("effectiveFrom")) is None for item in markers):
+        return None, (), "invalid_price_configuration"
+    when = _price_time(observed_at)
+    if markers and when is None:
+        return None, (), "pricing_time_missing"
+    effective = [item for item in markers if _price_time(item["effectiveFrom"]) <= when]
+    if not effective:
+        return None, (), None
+    effective.sort(key=lambda item: _price_time(item["effectiveFrom"]), reverse=True)
+    top_time = _price_time(effective[0]["effectiveFrom"])
+    competing = tuple(item for item in effective if _price_time(item["effectiveFrom"]) == top_time)
+    if len(competing) > 1:
+        return None, competing, "ambiguous_price_configuration"
+    return effective[0], competing, None
+
+
 def _cost(attrs, usage, *, model, provider, prices, observed_at, require_billing_mode=False):
     """Resolve billing basis before interpreting SDK money as a call charge.
 
@@ -262,20 +304,12 @@ def _cost(attrs, usage, *, model, provider, prices, observed_at, require_billing
     reported_identity = (provider, model)
     provider, model = pricing_identity(provider), pricing_identity(model)
     mode = attrs.get("aivision.billing.mode")
-    valid_prices = isinstance(prices, (list, tuple)) and (
-        prices.valid if isinstance(prices, IndexedModelPrices)
-        else all(isinstance(item, dict) for item in prices)
-    )
+    valid_prices = _prices_valid(prices)
     # Existing subscription rules can classify legacy placeholder identities.
     # Use their exact reported identity for billing mode, with normalized
     # provider and model still required to apply a call tariff.
     lookup = (provider, model) if provider and model else reported_identity
-    candidates = ()
-    if isinstance(prices, IndexedModelPrices):
-        candidates = prices.candidates(*lookup)
-    elif isinstance(prices, (list, tuple)) and all(isinstance(part, str) for part in lookup):
-        candidates = [item for item in prices if _metered_price(item)
-                      and (item.get("provider"), item.get("model")) == lookup]
+    candidates = _lookup_candidates(*lookup, prices) if all(isinstance(part, str) for part in lookup) else []
     markers = [item for item in candidates if item.get("pricingSource") == "subscription"]
     if mode is None and not markers and not require_billing_mode:
         return _pay_as_you_go_cost(attrs, usage, model=model, provider=provider, prices=prices, observed_at=observed_at)
@@ -289,19 +323,9 @@ def _cost(attrs, usage, *, model, provider, prices, observed_at, require_billing
     if mode is not None and mode != "subscription":
         error = "invalid_billing_mode"
     else:
-        if any(_price_time(item.get("effectiveFrom")) is None for item in markers):
-            error = "invalid_price_configuration"
-        elif markers and _price_time(observed_at) is None:
-            error = "pricing_time_missing"
-        else:
-            effective = [item for item in markers if _price_time(item["effectiveFrom"]) <= _price_time(observed_at)]
-            if not effective and mode is None and not require_billing_mode:
-                return _pay_as_you_go_cost(attrs, usage, model=model, provider=provider, prices=paygo_prices, observed_at=observed_at)
-            effective.sort(key=lambda item: _price_time(item["effectiveFrom"]), reverse=True)
-            if len(effective) > 1 and _price_time(effective[0]["effectiveFrom"]) == _price_time(effective[1]["effectiveFrom"]):
-                error = "ambiguous_price_configuration"
-            elif effective:
-                marker = effective[0]
+        marker, _, error = _select_subscription_marker(markers, observed_at)
+        if not marker and not error and mode is None and not require_billing_mode:
+            return _pay_as_you_go_cost(attrs, usage, model=model, provider=provider, prices=paygo_prices, observed_at=observed_at)
         if mode == "subscription":
             # Explicit call billing evidence is sufficient for the safe
             # subscription result even when a broad marker cannot be timed.
@@ -337,7 +361,7 @@ def _can_use_base_tariff(reason):
     return True
 
 
-def _official_base_estimate(usage, *, model, provider, prices, observed_at):
+def _resolve_official_base_price(provider, model, prices):
     if isinstance(prices, IndexedModelPrices):
         index = prices.official_models
     else:
@@ -345,14 +369,19 @@ def _official_base_estimate(usage, *, model, provider, prices, observed_at):
     selected = index.resolve(provider, model)
     supplement = index.supplement(provider, model, selected=selected)
     if supplement is not None:
-        selected = supplement
+        return supplement, True
+    return selected, False
+
+
+def _official_base_estimate(usage, *, model, provider, prices, observed_at):
+    selected, is_supplement = _resolve_official_base_price(provider, model, prices)
     if selected is None:
         estimate = _pay_as_you_go_cost({}, usage, model=model, provider=provider, prices=[], observed_at=observed_at)
         estimate["reason"] = "official_model_price_unavailable"
         return estimate
 
     price = dict(selected)
-    if supplement is not None:
+    if is_supplement:
         # Reuse the scalar calculator without registering this row as metered
         # pricing or representing a historical tariff as effective today.
         price.update(pricingSource="catalog", valuationBasis="current_catalog")
@@ -361,9 +390,9 @@ def _official_base_estimate(usage, *, model, provider, prices, observed_at):
         del price["unsupportedReason"]
     estimate = _pay_as_you_go_cost({}, usage, model=price["model"], provider=price["provider"],
                                   prices=[price], observed_at=observed_at)
-    if supplement is not None:
-        estimate.update(pricingSource=supplement["pricingSource"], valuationBasis="publisher_base_rate",
-                        publisherTariff=_thaw_price(supplement["publisherTariff"]))
+    if is_supplement:
+        estimate.update(pricingSource=selected["pricingSource"], valuationBasis="publisher_base_rate",
+                        publisherTariff=_thaw_price(selected["publisherTariff"]))
     else:
         estimate.update(pricingSource="official_catalog", valuationBasis="official_base_catalog")
     return estimate
@@ -426,47 +455,51 @@ def _current_catalog(item):
     return item.get("pricingSource") == "catalog" and item.get("valuationBasis") == "current_catalog"
 
 
-def _select_price(provider, model, prices, observed_at):
+def _select_price_decision(provider, model, prices, observed_at):
     if not provider:
-        return None, None, "provider_unknown"
+        return None, None, "provider_unknown", (), (), ()
     if not model:
-        return None, None, "model_unknown"
-    if prices is not None and (
-        not isinstance(prices, (list, tuple))
-        or (not prices.valid if isinstance(prices, IndexedModelPrices)
-            else any(not isinstance(item, dict) for item in prices))
-    ):
-        return None, None, "invalid_price_configuration"
-    candidates = (list(prices.candidates(provider, model)) if isinstance(prices, IndexedModelPrices) else [
-        item for item in prices or [] if _metered_price(item) and item.get("model") == model and item.get("provider") == provider
-    ])
+        return None, None, "model_unknown", (), (), ()
+    if prices is not None and not _prices_valid(prices):
+        return None, None, "invalid_price_configuration", (), (), ()
+    candidates = _lookup_candidates(provider, model, prices)
     if not candidates:
-        return None, None, "price_not_configured"
+        return None, None, "price_not_configured", (), (), ()
     if any(not _current_catalog(item) and _price_time(item.get("effectiveFrom")) is None
            or type(item.get("pricingPriority", 350)) is not int for item in candidates):
-        return None, None, "invalid_price_configuration"
+        return None, None, "invalid_price_configuration", (), (), ()
     when = _price_time(observed_at) if observed_at is not None else None
     if (observed_at is not None and when is None
             or observed_at is None and sum(not _current_catalog(item) for item in candidates) > 1):
-        return None, None, "pricing_time_missing"
-    candidates = [item for item in candidates
-                  if _current_catalog(item) or when is None or _price_time(item["effectiveFrom"]) <= when]
-    if not candidates:
-        return None, None, "price_not_effective"
+        return None, None, "pricing_time_missing", (), (), ()
+    effective = [item for item in candidates
+                 if _current_catalog(item) or when is None or _price_time(item["effectiveFrom"]) <= when]
+    if not effective:
+        return None, None, "price_not_effective", (), (), ()
     # Only a confirmed, effective reference can replace an explicitly
     # unsupported automatic catalog tariff. Invalid explicit rules and missing
     # usage still follow the usual validation path and remain unknown.
-    if any(item.get("pricingSource") == "reference" for item in candidates):
-        candidates = [item for item in candidates
-                      if not (_current_catalog(item) and item.get("unsupportedReason"))]
-    def rank(item):
-        return (item.get("pricingPriority", 350),
-                _price_time(item.get("effectiveFrom")) or datetime.min.replace(tzinfo=timezone.utc))
-    candidates.sort(key=rank, reverse=True)
-    price = candidates[0]
-    if len(candidates) > 1 and rank(price) == rank(candidates[1]):
-        return None, None, "ambiguous_price_configuration"
-    return price, when, None
+    bypassed = []
+    if any(item.get("pricingSource") == "reference" for item in effective):
+        kept = []
+        for item in effective:
+            if _current_catalog(item) and item.get("unsupportedReason"):
+                bypassed.append(item)
+            else:
+                kept.append(item)
+        effective = kept
+    effective.sort(key=_price_rank, reverse=True)
+    price = effective[0]
+    top_rank = _price_rank(price)
+    competing = tuple(item for item in effective if _price_rank(item) == top_rank)
+    if len(competing) > 1:
+        return None, None, "ambiguous_price_configuration", tuple(effective), competing, tuple(bypassed)
+    return price, when, None, tuple(effective), competing, tuple(bypassed)
+
+
+def _select_price(provider, model, prices, observed_at):
+    price, when, reason, _, _, _ = _select_price_decision(provider, model, prices, observed_at)
+    return price, when, reason
 
 
 def _pay_as_you_go_cost(attrs, usage, *, model, provider, prices, observed_at):

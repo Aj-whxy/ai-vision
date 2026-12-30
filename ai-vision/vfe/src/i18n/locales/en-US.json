@@ -6399,6 +6399,19 @@
       "discount": "Settlement multiplier {{value}}",
       "conversion": "USD per currency unit: {{value}}",
       "overrides": "Conditional overrides: {{count}}",
+      "whenLabel": "Condition",
+      "conditionAboveInputTokens": "Input tokens > {{count}}",
+      "conditionDimensions": "Dimensions: {{value}}",
+      "conditionWindow": "Time window: {{weekdays}} {{range}} ({{timezone}})",
+      "weekdays": {
+        "0": "Mon",
+        "1": "Tue",
+        "2": "Wed",
+        "3": "Thu",
+        "4": "Fri",
+        "5": "Sat",
+        "6": "Sun"
+      },
       "nativeAmount": "Original amount: {{currency}} {{value}}",
       "meters": {
         "input": "Input tokens",
@@ -6526,7 +6539,9 @@
       "reasoning": "Reasoning",
       "optional": "Optional; no separate rate",
       "hint": "Input includes cache; output includes reasoning. Separate rates replace those portions without double counting. Explicit 0 is supported; blank does not mean 0.",
-      "displayTitle": "Rates ({{currency}} / 1M tokens)"
+      "displayTitle": "Rates ({{currency}} / 1M tokens)",
+      "displayTitlePer1K": "Rates ({{currency}} / 1,000 tokens)",
+      "displayTitlePerTokens": "Rates ({{currency}} / {{unitTokens}} tokens)"
     },
     "rules": {
       "title": "Space pricing rules",
@@ -6537,7 +6552,153 @@
       "deleteTitle": "Delete pricing rule?",
       "deleteDescription": "Derived costs will be recalculated on the next read and may become unknown. Original telemetry is preserved.",
       "deleteError": "Could not delete the rule. Try again.",
-      "delete": "Delete rule"
+      "delete": "Delete rule",
+      "versionCount_one": "{{count}} version",
+      "versionCount_other": "{{count}} versions",
+      "effectiveInterval": "Effective interval [start, end)",
+      "shadowedFromStart": "Shadowed from start by a higher-priority rule",
+      "currentEffectiveExternal": "Currently effective: {{source}}"
+    },
+    "explain": {
+      "title": "Price history and effective rule lookup",
+      "description": "Inspect saved versions, resolved effective intervals, and which rule applies at a specific time using today’s available Space configuration.",
+      "dialogDescription": "Read-only lookup evaluated against active Space pricing rules and the current public catalog.",
+      "openButton": "Explain effective rule",
+      "inspectHistory": "History & explain",
+      "atLabel": "Lookup time",
+      "atHint": "Uses your browser’s local time zone ({{offset}} at the selected instant).",
+      "now": "Now",
+      "invalidTime": "Enter a valid local date and time.",
+      "billingModeLabel": "Billing mode",
+      "billingModes": {
+        "default": "Space default",
+        "pay_as_you_go": "Pay-as-you-go",
+        "subscription": "Subscription"
+      },
+      "submit": "Check effective rule",
+      "error": "Could not evaluate pricing rules. Try again.",
+      "currentConfigBadge": "Current Space configuration",
+      "currentConfigNote": "Evaluated against active Space rules and the current public catalog. It does not reconstruct deleted rules, historical catalog snapshots, or provider invoices.",
+      "billingModeApplied": "Evaluated with explicit billing mode: {{mode}}.",
+      "resolutionTitle": "Effective rule at selected time",
+      "reasonLabel": "Reason",
+      "valuationBasisLabel": "Valuation basis",
+      "version": "Rule version",
+      "noEffectiveDateCatalog": "Current catalog (no effective start date)",
+      "bypassedUnsupportedCatalogNote": "An effective reference rule replaced an unsupported entry in the current public catalog.",
+      "subscriptionEquivalentTitle": "Official base-rate comparison preview",
+      "subscriptionEquivalentNote": "Base rates used for non-billed comparison estimates. Actual subscription payment remains unknown.",
+      "omittedConditionsNote": "Comparison excludes conditional adjustments: {{conditions}}.",
+      "competingRulesTitle_one": "{{count}} competing rule",
+      "competingRulesTitle_other": "{{count}} competing rules",
+      "intervalsTitle": "Resolved effective intervals [start, end)",
+      "intervalsHint": "Each interval applies from its inclusive start time until its exclusive end time.",
+      "intervalsEmpty": "No effective intervals for this provider and model.",
+      "openStart": "−∞",
+      "openEnd": "+∞",
+      "selectedTimeBadge": "Selected time",
+      "savedVersionsTitle": "Saved versions and fallback entries",
+      "savedVersionsHint": "All active Space rules and relevant catalog or legacy entries evaluated relative to the selected time.",
+      "savedVersionsEmpty": "No saved rules or catalog entries found for this provider and model.",
+      "overriddenByDated": "Overridden by {{winner}} (effective {{effectiveFrom}}): {{reason}}",
+      "overriddenByUndated": "Overridden by {{winner}}: {{reason}}",
+      "statuses": {
+        "matched": "Effective rule matched",
+        "subscription": "Subscription billing",
+        "ambiguous": "Ambiguous rules",
+        "unknown": "No price applies"
+      },
+      "versionStatuses": {
+        "current": "Current",
+        "past": "Past",
+        "scheduled": "Scheduled",
+        "shadowed": "Shadowed",
+        "fallback": "Fallback"
+      },
+      "sources": {
+        "subscription": "Subscription / Coding Plan",
+        "manual": "Manual rates",
+        "legacy": "Legacy configuration",
+        "alias": "Confirmed alias",
+        "catalog": "Public catalog",
+        "reference": "Reference estimate"
+      },
+      "origins": {
+        "space_rule": "Space rule",
+        "legacy": "Legacy config",
+        "catalog": "Public catalog"
+      },
+      "valuationBases": {
+        "effective_price": "Effective-dated rule",
+        "current_catalog": "Current catalog snapshot",
+        "subscription": "Subscription billing"
+      },
+      "codes": {
+        "highest_priority_tier": "Selected because this rule has the highest priority tier among rules effective at the selected time.",
+        "latest_effective_from": "Selected because this rule has the latest effective start time within the winning priority tier.",
+        "only_effective_rule": "Selected as the only effective rule at the selected time.",
+        "catalog_fallback": "No dated Space rule was effective at the selected time, so the current public catalog applies as a fallback.",
+        "reference_overrides_unsupported_catalog": "Selected because an effective reference rule replaces an unsupported current public catalog entry.",
+        "subscription_marker_active": "An active subscription rule applies at the selected time, so billed cost cannot be determined from token rates.",
+        "explicit_subscription_mode": "Evaluated in explicit subscription billing mode, so billed cost cannot be determined from token rates.",
+        "ambiguous_priority_and_effective_time": "Multiple rules share the same priority tier and identical effective start time, so pricing is ambiguous.",
+        "no_rule_effective_yet": "Saved rules exist for this model, but none are effective at or before the selected time.",
+        "no_price_configured": "No Space rule or catalog price is configured for this provider and model.",
+        "unsupported_rule": "The matching catalog or pricing entry uses conditions that are not supported for automatic estimation.",
+        "invalid_price_configuration": "At least one matching pricing entry has an invalid configuration, blocking price resolution.",
+        "missing_required_rates": "The matching rule is missing required unit rates.",
+        "unknown_provider": "The provider identifier is missing or unknown, so no price can be matched.",
+        "unknown_model": "The model identifier is missing or unknown, so no price can be matched."
+      },
+      "overrideReasons": {
+        "higher_priority_tier": "Higher priority tier takes precedence",
+        "newer_effective_from": "Newer effective start time takes precedence",
+        "subscription_marker_active": "Active subscription marker takes precedence",
+        "reference_overrides_unsupported_catalog": "Effective reference rule replaces unsupported catalog entry",
+        "bypassed_by_pay_as_you_go_mode": "Bypassed because pay-as-you-go billing mode was requested",
+        "bypassed_by_subscription_mode": "Bypassed because subscription billing mode was requested",
+        "ambiguous_tie": "Tied in priority tier and effective start time with another rule"
+      },
+      "intervalTransitions": {
+        "no_rule_effective_yet": "Before the first effective rule",
+        "no_price_configured": "No matching rule or catalog price configured",
+        "only_effective_rule": "Only effective rule in this interval",
+        "catalog_fallback": "Current public catalog applies as fallback",
+        "explicit_subscription_mode": "Explicit subscription billing mode applies",
+        "subscription_marker_active": "Active subscription rule applies"
+      }
+    },
+    "traceExplain": {
+      "title": "Call pricing details",
+      "callTime": "Call time",
+      "recordedSectionTitle": "Recorded / server-calculated charge",
+      "nonAdditiveClipped": "Pricing ownership could not be fully verified from the trace outline, so an additive cost is unavailable.",
+      "reportedAmount": "Authoritative reported charge: {{amount}}",
+      "reportedZeroNote": "Explicitly reported as 0 by telemetry. Authoritative reported charges take precedence over Space pricing rules and public catalog estimates.",
+      "reportedNote": "Reported directly by telemetry. Authoritative reported charges take precedence over Space pricing rules and public catalog estimates.",
+      "matchedRuleEffective": "Matched {{source}} effective from {{effectiveFrom}}",
+      "unattributedReportedCost": "Unattributed SDK-reported amount (not billed invoice cost): {{amount}}",
+      "partialEquivalentValue": "Partial subscription estimate: {{amount}}",
+      "partialSubtotalAmount": "Known subtotal (incomplete): {{amount}}",
+      "estimatedAmount": "Server-calculated estimate: {{amount}}",
+      "currentCatalogBasisNote": "Estimated from the current public catalog snapshot, which does not establish a historical effective date.",
+      "lookupHelper": "Check today’s available Space configuration at this call’s time (separate from the recorded charge above).",
+      "openLookup": "Explain effective rule",
+      "dialogTitle": "Current Space configuration lookup",
+      "dialogDescription": "Inspect how today’s active Space rules and current catalog resolve this call’s provider, model, and timestamp.",
+      "separateLookupTitle": "Separate from recorded call charge",
+      "separateLookupNotice": "This lookup evaluates today’s available Space configuration and current catalog at the call’s timestamp. It does not prove a historical invoice or alter the recorded charge.",
+      "reportedPrecedenceNotice": "This call has an authoritative reported charge ({{amount}}), which takes precedence over Space rules and catalog estimates. The lookup below inspects today’s Space configuration for reference only.",
+      "badges": {
+        "nonAdditive": "Not additive",
+        "reportedZero": "Reported 0 (authoritative)",
+        "reported": "Reported (authoritative)",
+        "subscription": "Subscription",
+        "partial": "Partial subtotal",
+        "estimatedRule": "Space rule estimate",
+        "estimatedCatalog": "Current catalog estimate",
+        "unknown": "Cost unknown"
+      }
     },
     "cost": {
       "amountTrigger": {

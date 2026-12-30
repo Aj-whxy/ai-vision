@@ -11,6 +11,7 @@ import re
 import stat
 import zipfile
 import zlib
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from functools import cache
@@ -661,6 +662,120 @@ def get_space_model_prices(space):
                        'catalogSnapshot': rule.catalog_snapshot or None})
     prices.extend(subscription_price_supplements())
     return IndexedModelPrices(prices)
+
+
+_MAX_EPOCH_MS = 253402300799999
+
+
+def _parse_explain_time(params):
+    if 'at' not in params:
+        return timezone.now().astimezone(UTC), None
+    raw = params.get('at')
+    if not isinstance(raw, str) or not raw.strip():
+        raise PricingValidationError('at must be an explicit ISO timestamp with timezone or epoch milliseconds')
+    text = raw.strip()
+    if text.isascii() and text.isdigit():
+        try:
+            ms = int(text)
+            if ms > _MAX_EPOCH_MS:
+                raise OverflowError
+            seconds, millis = divmod(ms, 1000)
+            return datetime.fromtimestamp(seconds, tz=UTC).replace(microsecond=millis * 1000), text
+        except (ValueError, TypeError, OverflowError, OSError):
+            raise PricingValidationError('at must be a valid epoch millisecond timestamp') from None
+    try:
+        parsed = parse_datetime(text)
+        if parsed is None or timezone.is_naive(parsed):
+            raise ValueError
+        return parsed.astimezone(UTC), text
+    except (TypeError, ValueError, OverflowError, OSError):
+        raise PricingValidationError('at must be an explicit ISO timestamp with timezone or epoch milliseconds') from None
+
+
+def space_rule_history(*, space, rules, params=None):
+    """Evaluate server-resolved history for all active Space rule groups in one pass."""
+    from apps.core.services.model_pricing_explain import explain_model_price
+
+    at_dt, _ = _parse_explain_time(params or {})
+    history_at = at_dt.isoformat()
+    if not rules:
+        return history_at, []
+
+    groups = {}
+    for rule in rules:
+        groups.setdefault((rule.provider, rule.model), {})[rule.uuid] = rule.gmt_create
+
+    prices = get_space_model_prices(space)
+    history = []
+    for provider, model in sorted(
+        groups, key=lambda item: (item[0].casefold(), item[1].casefold(), item[0], item[1])
+    ):
+        explained = explain_model_price(
+            provider=provider,
+            model=model,
+            prices=prices,
+            at=at_dt,
+            space_rule_meta=groups[provider, model],
+        )
+        history.append({
+            'provider': explained['provider'],
+            'model': explained['model'],
+            'requestedProvider': explained['requestedProvider'],
+            'requestedModel': explained['requestedModel'],
+            'at': explained['at'],
+            'valuationContext': explained['valuationContext'],
+            'hasInvalidPriceConfiguration': explained['hasInvalidPriceConfiguration'],
+            'resolution': explained['resolution'],
+            'savedVersions': explained['savedVersions'],
+            'intervals': explained['intervals'],
+        })
+    return history_at, history
+
+
+def explain_model_pricing(*, space, params):
+    """Explain the effective price rule and history for a provider/model at a time."""
+    from apps.core.services.model_pricing_explain import explain_model_price
+
+    allowed = {'provider', 'model', 'at', 'billingMode', 'responseModel'}
+    if set(params) - allowed:
+        raise PricingValidationError('Unknown explain query parameter')
+    provider = _identity(params.get('provider'), 'provider', 128)
+    model = _identity(params.get('model'), 'model', 256)
+    at_dt, requested_at = _parse_explain_time(params)
+    billing_mode = None
+    if 'billingMode' in params:
+        raw_mode = params.get('billingMode')
+        if raw_mode not in ('pay_as_you_go', 'subscription'):
+            raise PricingValidationError('billingMode must be pay_as_you_go or subscription')
+        billing_mode = raw_mode
+    response_model = None
+    if 'responseModel' in params:
+        response_model = _identity(params.get('responseModel'), 'responseModel', 256)
+
+    prices = get_space_model_prices(space)
+    norm_provider, norm_model = pricing_identity(provider), pricing_identity(model)
+    lookup_provider, lookup_model = (
+        (norm_provider, norm_model) if norm_provider and norm_model else (provider, model)
+    )
+    space_rule_meta = dict(
+        ModelPricingRule.objects.filter(
+            space=space,
+            provider=lookup_provider,
+            model=lookup_model,
+            gmt_deleted__isnull=True,
+        ).values_list('uuid', 'gmt_create')
+    )
+    result = explain_model_price(
+        provider=provider,
+        model=model,
+        prices=prices,
+        at=at_dt,
+        requested_at=requested_at,
+        billing_mode=billing_mode,
+        response_model=response_model,
+        space_rule_meta=space_rule_meta,
+    )
+    return {**result, 'warnings': list(WARNINGS)}
 
 
 def native_inventory(*, space, user, params):
