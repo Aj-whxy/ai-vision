@@ -6,8 +6,112 @@ import { DialogContent } from "@/components/dialogs/DialogContent"
 import { importPricingRules } from "./api"
 import type { PricingRule, PricingTariff } from "./types"
 
-export function TariffSummary({ tariff }: { tariff: PricingTariff }) {
+function formatWindowMinute(minute: number): string {
+  const hours = Math.floor(minute / 60)
+  const mins = minute % 60
+  return `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}`
+}
+
+function TariffConditionList({ when }: { when: Record<string, unknown> }) {
+  const { t, i18n } = useTranslation()
+  const locale = i18n.resolvedLanguage || i18n.language
+  const parts: string[] = []
+  if (typeof when.aboveInputTokens === "number") {
+    parts.push(
+      t("modelPricing.tariff.conditionAboveInputTokens", {
+        count: when.aboveInputTokens.toLocaleString(locale),
+      })
+    )
+  }
+  if (
+    when.dimensions &&
+    typeof when.dimensions === "object" &&
+    !Array.isArray(when.dimensions)
+  ) {
+    const entries = Object.entries(when.dimensions as Record<string, unknown>)
+      .map(([key, value]) => `${key}=${String(value)}`)
+      .join(", ")
+    if (entries) {
+      parts.push(
+        t("modelPricing.tariff.conditionDimensions", { value: entries })
+      )
+    }
+  }
+  if (
+    when.window &&
+    typeof when.window === "object" &&
+    !Array.isArray(when.window)
+  ) {
+    const win = when.window as {
+      timezone?: unknown
+      weekdays?: unknown
+      startMinute?: unknown
+      endMinute?: unknown
+    }
+    const weekdays = Array.isArray(win.weekdays)
+      ? win.weekdays
+          .filter((day): day is number => typeof day === "number")
+          .map((day) =>
+            t(`modelPricing.tariff.weekdays.${day}`, {
+              defaultValue: String(day),
+            })
+          )
+          .join(", ")
+      : ""
+    const range =
+      typeof win.startMinute === "number" && typeof win.endMinute === "number"
+        ? `${formatWindowMinute(win.startMinute)}–${formatWindowMinute(win.endMinute)}`
+        : ""
+    const zone = typeof win.timezone === "string" ? win.timezone : ""
+    parts.push(
+      t("modelPricing.tariff.conditionWindow", {
+        weekdays,
+        range,
+        timezone: zone,
+      })
+    )
+  }
+  if (parts.length === 0) {
+    return <span className="font-mono break-all">{JSON.stringify(when)}</span>
+  }
+  return <span className="break-words">{parts.join(" · ")}</span>
+}
+
+export function TariffSummary({
+  tariff,
+  expanded = false,
+}: {
+  tariff: PricingTariff
+  expanded?: boolean
+}) {
   const { t } = useTranslation()
+  const overrideList = (
+    <ul className="mt-1.5 space-y-1.5">
+      {tariff.overrides.map((override, index) => (
+        <li
+          key={index}
+          className="space-y-1 rounded-md border border-border/70 bg-muted/30 p-2"
+        >
+          <p className="text-muted-foreground">
+            <span className="font-medium text-foreground">
+              {t("modelPricing.tariff.whenLabel")}:{" "}
+            </span>
+            <TariffConditionList when={override.when} />
+          </p>
+          <div className="flex flex-wrap gap-x-3 gap-y-0.5 font-mono">
+            {Object.entries(override.rates).map(([meter, rate]) => (
+              <span key={meter} className="break-all">
+                {t(`modelPricing.tariff.meters.${meter}`, {
+                  defaultValue: meter,
+                })}
+                : {rate.price} / {rate.per}
+              </span>
+            ))}
+          </div>
+        </li>
+      ))}
+    </ul>
+  )
   return (
     <div className="space-y-1 text-xs">
       <div>
@@ -15,7 +119,7 @@ export function TariffSummary({ tariff }: { tariff: PricingTariff }) {
         {t("modelPricing.tariff.discount", { value: tariff.discount })}
       </div>
       {Object.entries(tariff.rates).map(([meter, rate]) => (
-        <div key={meter} className="break-all">
+        <div key={meter} className="font-mono break-all">
           {t(`modelPricing.tariff.meters.${meter}`, { defaultValue: meter })}:{" "}
           {rate.price} / {rate.per}
         </div>
@@ -25,18 +129,26 @@ export function TariffSummary({ tariff }: { tariff: PricingTariff }) {
           value: tariff.usdPerCurrencyUnit,
         })}
       </div>
-      {tariff.overrides.length > 0 && (
-        <details>
-          <summary className="cursor-pointer">
-            {t("modelPricing.tariff.overrides", {
-              count: tariff.overrides.length,
-            })}
-          </summary>
-          <pre className="max-h-48 overflow-auto whitespace-pre-wrap">
-            {JSON.stringify(tariff.overrides, null, 2)}
-          </pre>
-        </details>
-      )}
+      {tariff.overrides.length > 0 &&
+        (expanded ? (
+          <div className="pt-1">
+            <p className="font-medium text-foreground">
+              {t("modelPricing.tariff.overrides", {
+                count: tariff.overrides.length,
+              })}
+            </p>
+            {overrideList}
+          </div>
+        ) : (
+          <details>
+            <summary className="cursor-pointer rounded-sm focus-visible:outline-2 focus-visible:outline-ring">
+              {t("modelPricing.tariff.overrides", {
+                count: tariff.overrides.length,
+              })}
+            </summary>
+            {overrideList}
+          </details>
+        ))}
     </div>
   )
 }

@@ -11,6 +11,7 @@ import re
 import stat
 import zipfile
 import zlib
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from functools import cache
@@ -661,6 +662,80 @@ def get_space_model_prices(space):
                        'catalogSnapshot': rule.catalog_snapshot or None})
     prices.extend(subscription_price_supplements())
     return IndexedModelPrices(prices)
+
+
+_MAX_EPOCH_MS = 253402300799999
+
+
+def _parse_explain_time(params):
+    if 'at' not in params:
+        return timezone.now().astimezone(UTC), None
+    raw = params.get('at')
+    if not isinstance(raw, str) or not raw.strip():
+        raise PricingValidationError('at must be an explicit ISO timestamp with timezone or epoch milliseconds')
+    text = raw.strip()
+    if text.isdigit():
+        ms = int(text)
+        if ms > _MAX_EPOCH_MS:
+            raise PricingValidationError('at must be a valid epoch millisecond timestamp')
+        seconds, millis = divmod(ms, 1000)
+        try:
+            return datetime.fromtimestamp(seconds, tz=UTC).replace(microsecond=millis * 1000), text
+        except (ValueError, OverflowError, OSError):
+            raise PricingValidationError('at must be a valid epoch millisecond timestamp') from None
+    try:
+        parsed = parse_datetime(text)
+    except (TypeError, ValueError):
+        parsed = None
+    if parsed is None or timezone.is_naive(parsed):
+        raise PricingValidationError('at must be an explicit ISO timestamp with timezone or epoch milliseconds')
+    return parsed.astimezone(UTC), text
+
+
+def explain_model_pricing(*, space, params):
+    """Explain the effective price rule and history for a provider/model at a time."""
+    from apps.core.services.model_pricing_explain import explain_model_price
+
+    allowed = {'provider', 'model', 'at', 'billingMode', 'responseModel'}
+    if set(params) - allowed:
+        raise PricingValidationError('Unknown explain query parameter')
+    provider = _identity(params.get('provider'), 'provider', 128)
+    model = _identity(params.get('model'), 'model', 256)
+    at_dt, requested_at = _parse_explain_time(params)
+    billing_mode = None
+    if 'billingMode' in params:
+        raw_mode = params.get('billingMode')
+        if raw_mode not in ('pay_as_you_go', 'subscription'):
+            raise PricingValidationError('billingMode must be pay_as_you_go or subscription')
+        billing_mode = raw_mode
+    response_model = None
+    if 'responseModel' in params:
+        response_model = _identity(params.get('responseModel'), 'responseModel', 256)
+
+    prices = get_space_model_prices(space)
+    norm_provider, norm_model = pricing_identity(provider), pricing_identity(model)
+    lookup_provider, lookup_model = (
+        (norm_provider, norm_model) if norm_provider and norm_model else (provider, model)
+    )
+    space_rule_meta = dict(
+        ModelPricingRule.objects.filter(
+            space=space,
+            provider=lookup_provider,
+            model=lookup_model,
+            gmt_deleted__isnull=True,
+        ).values_list('uuid', 'gmt_create')
+    )
+    result = explain_model_price(
+        provider=provider,
+        model=model,
+        prices=prices,
+        at=at_dt,
+        requested_at=requested_at,
+        billing_mode=billing_mode,
+        response_model=response_model,
+        space_rule_meta=space_rule_meta,
+    )
+    return {**result, 'warnings': list(WARNINGS)}
 
 
 def native_inventory(*, space, user, params):

@@ -20,6 +20,7 @@ export interface CostCoverage {
   currency: string
   unknownReasons: Record<string, number>
   additive: boolean
+  ownershipReason?: string
 }
 
 export interface PricingRates {
@@ -108,5 +109,187 @@ export interface PricingInventory {
   }[]
   costCoverage: CostCoverage
   scope: { agentProduct: string | null; agentUuid: string | null }
+  warnings: string[]
+}
+
+export type PricingExplainOrigin = "space_rule" | "legacy" | "catalog"
+export type PricingExplainRuleKind =
+  | "subscription"
+  | "manual"
+  | "legacy"
+  | "alias"
+  | "catalog"
+  | "reference"
+export type PricingExplainStatus =
+  | "matched"
+  | "subscription"
+  | "ambiguous"
+  | "unknown"
+export type PricingExplainVersionStatus =
+  | "current"
+  | "past"
+  | "scheduled"
+  | "shadowed"
+  | "fallback"
+export type PricingExplainValuationBasis =
+  | "effective_price"
+  | "current_catalog"
+  | "subscription"
+
+export type PricingExplainCode =
+  | "highest_priority_tier"
+  | "latest_effective_from"
+  | "only_effective_rule"
+  | "catalog_fallback"
+  | "reference_overrides_unsupported_catalog"
+  | "subscription_marker_active"
+  | "explicit_subscription_mode"
+  | "ambiguous_priority_and_effective_time"
+  | "no_rule_effective_yet"
+  | "no_price_configured"
+  | "unsupported_rule"
+  | "invalid_price_configuration"
+  | "missing_required_rates"
+  | "unknown_provider"
+  | "unknown_model"
+
+export type PricingOverrideReason =
+  | "higher_priority_tier"
+  | "newer_effective_from"
+  | "subscription_marker_active"
+  | "reference_overrides_unsupported_catalog"
+  | "bypassed_by_pay_as_you_go_mode"
+  | "bypassed_by_subscription_mode"
+  | "ambiguous_tie"
+
+export interface PricingRuleSummaryRef {
+  id: string
+  uuid: string | null
+  version: string | null
+  kind: PricingExplainRuleKind
+  pricingSource: string
+  priority: number | null
+  effectiveFrom: string | null
+}
+
+export interface PricingExplainRuleEntry {
+  id: string
+  uuid: string | null
+  version: string | null
+  origin: PricingExplainOrigin
+  kind: PricingExplainRuleKind
+  pricingSource: string
+  valuationBasis: PricingExplainValuationBasis
+  priority: number | null
+  currency: string
+  unitTokens: number | null
+  rates: Partial<PricingRates>
+  tariff: PricingTariff | null
+  estimateListPrice: boolean
+  effectiveFrom: string | null
+  createdAt: string | null
+  catalogProvider: string | null
+  catalogModel: string | null
+  catalogSnapshot: string | null
+  unsupportedReason: string | null
+  invalid: boolean
+  invalidReason: string | null
+}
+
+export interface PricingExplainSavedVersion extends PricingExplainRuleEntry {
+  status: PricingExplainVersionStatus
+  isSelected: boolean
+  isCompeting: boolean
+  overriddenBy: PricingRuleSummaryRef | null
+  overrideReason: PricingOverrideReason | null
+}
+
+export interface PricingExplainListPriceEquivalent {
+  available: boolean
+  reason: string | null
+  pricingSource: string | null
+  valuationBasis: string | null
+  provider: string | null
+  model: string | null
+  currency: string
+  unitTokens: number | null
+  rates: Partial<PricingRates>
+  catalogProvider: string | null
+  catalogModel: string | null
+  catalogSnapshot: string | null
+  version: string | null
+  omittedConditions: string | null
+  publisherTariff: Record<string, unknown> | null
+}
+
+export interface PricingExplainResolution {
+  status: PricingExplainStatus
+  reason: string | null
+  explanationCode: PricingExplainCode
+  why: {
+    code: PricingExplainCode
+    summary: string
+    winningPriority: number | null
+    winningEffectiveFrom: string | null
+    bypassedUnsupportedCatalog: PricingRuleSummaryRef | null
+    shadowedCount: number
+    competingCount: number
+  }
+  billingMode: "pay_as_you_go" | "subscription" | null
+  pricingSource: string | null
+  valuationBasis: PricingExplainValuationBasis | null
+  effectiveFrom: string | null
+  version: string | null
+  uuid: string | null
+  currency: string | null
+  unitTokens: number | null
+  rates: Partial<PricingRates> | null
+  tariff: PricingTariff | null
+  catalogProvider: string | null
+  catalogModel: string | null
+  catalogSnapshot: string | null
+  matchedRule: PricingExplainRuleEntry | null
+  competingRules: PricingExplainRuleEntry[]
+  listPriceEquivalent: PricingExplainListPriceEquivalent | null
+}
+
+export interface PricingExplainInterval {
+  start: string | null
+  end: string | null
+  containsSelectedAt: boolean
+  status: PricingExplainStatus
+  reason: string | null
+  explanationCode: PricingExplainCode
+  transitionReason: PricingOverrideReason | PricingExplainCode | null
+  pricingSource: string | null
+  valuationBasis: PricingExplainValuationBasis | null
+  effectiveFrom: string | null
+  version: string | null
+  uuid: string | null
+  currency: string | null
+  unitTokens: number | null
+  rates: Partial<PricingRates> | null
+  tariff: PricingTariff | null
+  catalogProvider: string | null
+  catalogModel: string | null
+  catalogSnapshot: string | null
+  matchedRule: PricingExplainRuleEntry | null
+  competingRules: PricingExplainRuleEntry[]
+}
+
+export interface ModelPricingExplain {
+  provider: string | null
+  model: string | null
+  requestedProvider: string
+  requestedModel: string
+  requestedResponseModel: string | null
+  at: string
+  requestedAt: string | null
+  billingMode: "pay_as_you_go" | "subscription" | null
+  valuationContext: "current_configuration"
+  hasInvalidPriceConfiguration: boolean
+  resolution: PricingExplainResolution
+  savedVersions: PricingExplainSavedVersion[]
+  intervals: PricingExplainInterval[]
   warnings: string[]
 }

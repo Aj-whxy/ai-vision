@@ -558,6 +558,7 @@ The authenticated API base is
 | `POST /rules/import` | Atomic administrator-only import or preview, with `{format, document, preview}` |
 | `DELETE /rules/{uuid}` | Deactivate a rule within this Space; administrator only |
 | `GET /inventory` | Model-level native cost evidence for explicit `from`/`to` bounds |
+| `GET /explain` | Read-only effective rule resolution, saved versions, and half-open `[start, end)` intervals for `(provider, model)` at an optional timestamp and billing mode; Space members (`MODEL_PRICING_READ`) |
 | `GET /exchange-rates` | Current dated public FX snapshot and refresh capability; Space members |
 | `POST /exchange-rates/sync` | Explicit bounded ECB refresh, no body options; administrator only |
 

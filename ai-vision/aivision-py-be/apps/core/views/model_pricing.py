@@ -167,3 +167,13 @@ class ModelPricingInventoryView(APIView):
             # Do not expose upstream URLs, credentials or database error bodies.
             return error_response('Native pricing inventory query failed; retry shortly', code=3035, status=502)
         return success_response(data)
+
+
+class ModelPricingExplainView(APIView):
+    def get(self, request, space_id):
+        ctx = _context(request, space_id)
+        try:
+            data = pricing.explain_model_pricing(space=ctx.space, params=request.query_params)
+        except pricing.PricingValidationError as exc:
+            return error_response(exc.public_message)
+        return success_response(data)
