@@ -319,7 +319,7 @@ def _bounded_snapshot_chunks(client, space_id, identifiers, *, paged=False):
         yield identifiers, [{'supported': False, 'reason': 'source_memory_budget', 'trace_id': identifiers[0]}]
 
 
-def _publish_chunk(client, payloads, payload_sizes=None):
+def _publish_chunk(client, payloads, payload_sizes=None, *, pending_only=False):
     if not payloads:
         return []
     stored = [_storage_projection(payload) for payload in payloads]
@@ -337,17 +337,20 @@ def _publish_chunk(client, payloads, payload_sizes=None):
         size = sum(payload_sizes) + 2 * (len(payloads) - 1) + len('{"projections": []}')
         if size > 16 * 1024 * 1024:
             middle = len(payloads) // 2
-            return (_publish_chunk(client, payloads[:middle], payload_sizes[:middle])
-                    + _publish_chunk(client, payloads[middle:], payload_sizes[middle:]))
+            return (_publish_chunk(client, payloads[:middle], payload_sizes[:middle], pending_only=pending_only)
+                    + _publish_chunk(client, payloads[middle:], payload_sizes[middle:], pending_only=pending_only))
+    # This precondition is safe only for pages acknowledged as pending.
+    # Ordinary repairs may legitimately replace a clean projection.
+    options = {"headers": {"X-AIVision-Require-Dirty": "1"}} if pending_only else {}
     if client.__dict__.get("_projection_batch_publish") is False:
-        return [client.post(PATH + "/publish", payload=payload) for payload in payloads]
+        return [client.post(PATH + "/publish", payload=payload, **options) for payload in payloads]
     try:
-        response = client.post(PATH + "/batch-publish", payload={"projections": payloads})
+        response = client.post(PATH + "/batch-publish", payload={"projections": payloads}, **options)
     except TraceQueryServiceError as exc:
         if exc.code != 3019:
             raise
         client._projection_batch_publish = False
-        return _publish_chunk(client, payloads, payload_sizes)
+        return _publish_chunk(client, payloads, payload_sizes, pending_only=pending_only)
     data = response.get("data")
     if (response.get("supported") is not True or response.get("contract") != "native-trace-publish-batch-v1"
             or not isinstance(data, list) or len(data) != len(payloads)):
@@ -357,7 +360,8 @@ def _publish_chunk(client, payloads, payload_sizes=None):
     return data
 
 
-def project_batch(client, *, space_id, prices, limit=100, after_trace_id="", backfill=False):
+def project_batch(client, *, space_id, prices, limit=100, after_trace_id="", backfill=False,
+                  pending_after_trace_id=None):
     if type(limit) is not int or not 1 <= limit <= 500:
         raise ValueError("limit must be between 1 and 500")
     counts = {"published": 0, "deferred": 0, "conflicts": 0, "errors": 0, "seen": 0}
@@ -367,12 +371,13 @@ def project_batch(client, *, space_id, prices, limit=100, after_trace_id="", bac
             raise ProjectionDeferred(enrolled.get("reason", "backfill_unavailable"))
         counts["backfillComplete"] = enrolled.get("complete") is True
         counts["enrolled"] = enrolled.get("enrolled", 0)
-    dirty = client.get(PATH + "/dirty", params={"space_id": str(space_id), "limit": limit,
-                                                "after_trace_id": after_trace_id,
-                                                "required_supplement": METRICS_VERSION,
-                                                "required_statistics": STATISTICS_VERSION,
-                                                "projection_context": projection_context(prices),
-                                                "required_pricing": PRICING_CONTRACT, "required_topics": "v1"})
+    params = {"space_id": str(space_id), "limit": limit, "after_trace_id": after_trace_id,
+              "required_supplement": METRICS_VERSION, "required_statistics": STATISTICS_VERSION,
+              "projection_context": projection_context(prices), "required_pricing": PRICING_CONTRACT,
+              "required_topics": "v1"}
+    if pending_after_trace_id is not None:
+        params["pending_after_trace_id"] = pending_after_trace_id
+    dirty = client.get(PATH + "/dirty", params=params)
     if dirty.get("supported") is not True:
         raise ProjectionDeferred(dirty.get("reason", "projector_unavailable"))
     if 'required_supplement' in dirty and dirty['required_supplement'] != METRICS_VERSION:
@@ -386,7 +391,16 @@ def project_batch(client, *, space_id, prices, limit=100, after_trace_id="", bac
     rows = dirty.get("data")
     if not isinstance(rows, list) or len(rows) > limit:
         raise TraceQueryServiceError("Invalid dirty Trace page", 3035)
-    previous = after_trace_id
+    # Older servers ignore the optional cursor and return the ordinary page.
+    pending = dirty.get("pending_only", False)
+    if type(pending) is not bool or (pending and (pending_after_trace_id is None or not rows)):
+        raise TraceQueryServiceError("Invalid pending Trace acknowledgement", 3035)
+    if pending_after_trace_id is not None:
+        counts["pendingOnly"] = pending
+    if pending:
+        counts["alreadyProjected"] = 0
+        counts["pendingHasMore"] = dirty.get("has_more") is True
+    previous = pending_after_trace_id if pending else after_trace_id
     identifiers = []
     for item in rows:
         identifier = item.get("trace_id") if isinstance(item, dict) else None
@@ -395,10 +409,14 @@ def project_batch(client, *, space_id, prices, limit=100, after_trace_id="", bac
         previous = identifier
         identifiers.append(identifier)
     def publish(payloads, payload_sizes):
-        receipts = _publish_chunk(client, payloads, payload_sizes)
+        receipts = (_publish_chunk(client, payloads, payload_sizes, pending_only=True)
+                    if pending else _publish_chunk(client, payloads, payload_sizes))
         for payload, published in zip(payloads, receipts):
-            if published.get("supported") is False and published.get("reason") in {"source_revision_changed", "maintenance_generation_changed"}:
+            if published.get("supported") is False and published.get("reason") in {
+                    "source_revision_changed", "maintenance_generation_changed", "source_already_projected"}:
                 counts["conflicts"] += 1
+                if pending and published["reason"] == "source_already_projected":
+                    counts["alreadyProjected"] += 1
             elif published.get("supported") is not True:
                 raise ProjectionDeferred(published.get("reason", "publication_unavailable"))
             elif published.get("published") is not True or published.get("source_revision") != payload["source_revision"]:
@@ -447,5 +465,5 @@ def project_batch(client, *, space_id, prices, limit=100, after_trace_id="", bac
                     snapshots.clear()
                     payloads.clear()
                     snapshot = payload = snapshots = payloads = None
-    counts["afterTraceId"] = previous if len(rows) == limit else ""
+    counts["afterTraceId"] = previous if (len(rows) == limit and dirty.get("has_more") is not False) else ""
     return counts
