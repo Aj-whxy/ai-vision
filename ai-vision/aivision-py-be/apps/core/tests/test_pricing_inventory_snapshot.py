@@ -38,6 +38,7 @@ class PricingInventorySnapshotTests(TestCase):
     def detail(self, index=1, *, model='same', usage=True):
         detail = trace(index, usage=usage)
         span = detail['spans'][0]
+        span['parent_span_id'] = ''
         span['attributes'].update({'gen_ai.request.model': model, 'gen_ai.provider.name': 'openai'})
         span['resource_attributes'] = {'aivision.space.id': str(self.space.uuid), 'aivision.agent.id': 'agent-a'}
         return detail

@@ -255,6 +255,11 @@ def _read_snapshot(provider, query, client, wire, *, raw, compact, physical_user
             start = timestamp_ns(span.get("start_time_unix_nano"))
             if start is None or not from_ns <= start < to_ns:
                 invalid("raw Span outside selected window")
+            if has_pricing_context:
+                if not isinstance(span.get("attributes"), dict):
+                    invalid("invalid raw Span attributes")
+                if not isinstance(span.get("parent_span_id"), str):
+                    invalid("invalid raw Span parent identity")
         all_span_ids = set(span_ids)
         for span in context_spans:
             if not isinstance(span, dict):
@@ -273,11 +278,11 @@ def _read_snapshot(provider, query, client, wire, *, raw, compact, physical_user
                 end = timestamp_ns(end_raw)
                 if end is None or not 0 <= end < 2**64:
                     invalid("invalid pricing context Span end timestamp")
-            if span.get("attributes") is not None and not isinstance(span.get("attributes"), dict):
+            if not isinstance(span.get("attributes"), dict):
                 invalid("invalid pricing context Span attributes")
-            if span.get("resource_attributes") is not None and not isinstance(span.get("resource_attributes"), dict):
+            if not isinstance(span.get("resource_attributes"), dict):
                 invalid("invalid pricing context Span resource attributes")
-            if span.get("parent_span_id") is not None and not isinstance(span.get("parent_span_id"), str):
+            if not isinstance(span.get("parent_span_id"), str):
                 invalid("invalid pricing context Span parent identity")
         span_count += len(spans)
         context_span_count += len(context_spans)

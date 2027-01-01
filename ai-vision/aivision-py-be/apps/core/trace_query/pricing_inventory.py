@@ -170,6 +170,11 @@ def _residual_observations(details, expected_spans, expected_context_spans, wire
             if (not isinstance(sid, str) or not sid or sid in span_ids or span.get('trace_id') != trace_id
                     or start is None or not from_ns <= start < to_ns):
                 _invalid_mixed()
+            if expected_context_spans is not None and (
+                not isinstance(span.get('attributes'), dict)
+                or not isinstance(span.get('parent_span_id'), str)
+            ):
+                _invalid_mixed()
             span_ids.add(sid)
             owners.add(str(provider._span_resource(span).get('aivision.agent.id') or ''))
         for span in context_spans:
@@ -182,9 +187,9 @@ def _residual_observations(details, expected_spans, expected_context_spans, wire
             if (not isinstance(sid, str) or not sid or sid in span_ids or span.get('trace_id') != trace_id
                     or start is None or not 0 <= start < 2**64 or from_ns <= start < to_ns
                     or end is None or not 0 <= end < 2**64
-                    or span.get('attributes') is not None and not isinstance(span.get('attributes'), dict)
-                    or span.get('resource_attributes') is not None and not isinstance(span.get('resource_attributes'), dict)
-                    or span.get('parent_span_id') is not None and not isinstance(span.get('parent_span_id'), str)):
+                    or not isinstance(span.get('attributes'), dict)
+                    or not isinstance(span.get('resource_attributes'), dict)
+                    or not isinstance(span.get('parent_span_id'), str)):
                 _invalid_mixed()
             span_ids.add(sid)
             owners.add(str(provider._span_resource(span).get('aivision.agent.id') or ''))

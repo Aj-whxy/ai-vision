@@ -918,3 +918,170 @@ class PricingCrossWindowContextTests(TestCase):
                     )
                 self.assertEqual(exc.exception.code, 3035)
                 self.assertNotIn('X-AIVision-Pricing-Context', self.get.call_args.kwargs['headers'])
+
+    def test_missing_or_null_context_span_ownership_fields_fail_closed(self):
+        traces = self._option_a_traces()
+        scopes = (
+            ('metrics_space', 'metrics', {}, frozenset({'traceB'})),
+            ('metrics_product', 'metrics', {'agent_product': 'langfuse'}, frozenset({'traceB'})),
+            ('mixed_agent', 'mixed', {'agent_uuid': self.agent.uuid}, frozenset({'traceB'})),
+        )
+
+        # [T-1000ms, T): mutating only raw[0].contextSpans[0].parent_span_id (omit or null)
+        # must fail closed with 422 / 3035 instead of making parent appear additive.
+        for label, mode, scope_params, projected_ids in scopes:
+            valid = self._build_wire_payload(
+                all_traces=traces,
+                lower=self.t_ms - 1000,
+                upper=self.t_ms,
+                mode=mode,
+                agent_uuid=scope_params.get('agent_uuid', ''),
+                projected_ids=projected_ids,
+            )
+            self.get.side_effect = [response(json.dumps(valid).encode())]
+            baseline = self.client.get(
+                self.base + '/inventory',
+                {'from': str(self.t_ms - 1000), 'to': str(self.t_ms), **scope_params},
+            )
+            self.assertEqual(baseline.status_code, 200, (label, baseline.data))
+            self.assertFalse(baseline.data['data']['costCoverage']['additive'])
+            self.assertIsNone(baseline.data['data']['costCoverage']['knownSubtotal'])
+
+            for kind, mutate in (
+                ('omit_parent_span_id', lambda p: p['raw'][0]['contextSpans'][0].pop('parent_span_id')),
+                ('null_parent_span_id', lambda p: p['raw'][0]['contextSpans'][0].__setitem__('parent_span_id', None)),
+            ):
+                with self.subTest(window='parent', scope=label, mutation=kind):
+                    bad = deepcopy(valid)
+                    mutate(bad)
+                    self.get.side_effect = [response(json.dumps(bad).encode())]
+                    res = self.client.get(
+                        self.base + '/inventory',
+                        {'from': str(self.t_ms - 1000), 'to': str(self.t_ms), **scope_params},
+                    )
+                    self.assertEqual(res.status_code, 422, (label, kind, res.data))
+                    self.assertEqual(res.data['code'], 3035)
+                    self.assertIsNone(res.data.get('data'))
+
+            # Explicit root parent_span_id ("") on contextSpans remains valid (200).
+            with self.subTest(window='parent', scope=label, control='explicit_empty_root_parent_span_id'):
+                root_ctx = deepcopy(valid)
+                root_ctx['raw'][0]['contextSpans'][0]['parent_span_id'] = ''
+                self.get.side_effect = [response(json.dumps(root_ctx).encode())]
+                res = self.client.get(
+                    self.base + '/inventory',
+                    {'from': str(self.t_ms - 1000), 'to': str(self.t_ms), **scope_params},
+                )
+                self.assertEqual(res.status_code, 200, (label, res.data))
+                cov = res.data['data']['costCoverage']
+                self.assertEqual((cov['billableCalls'], cov['knownSubtotal'], cov['additive']), (1, '0.01', True))
+
+        # [T, U): mutating only raw[0].contextSpans[0].attributes or resource_attributes
+        # (omit or null) must fail closed with 422 / 3035 instead of making child appear additive.
+        for label, mode, scope_params, projected_ids in scopes:
+            valid = self._build_wire_payload(
+                all_traces=traces,
+                lower=self.t_ms,
+                upper=self.u_ms,
+                mode=mode,
+                agent_uuid=scope_params.get('agent_uuid', ''),
+                projected_ids=projected_ids,
+            )
+            self.get.side_effect = [response(json.dumps(valid).encode())]
+            baseline = self.client.get(
+                self.base + '/inventory',
+                {'from': str(self.t_ms), 'to': str(self.u_ms), **scope_params},
+            )
+            self.assertEqual(baseline.status_code, 200, (label, baseline.data))
+            self.assertEqual(baseline.data['data']['costCoverage']['billableCalls'], 2)
+            self.assertFalse(baseline.data['data']['costCoverage']['additive'])
+            by_model = {row['model']: row['costCoverage'] for row in baseline.data['data']['models']}
+            self.assertEqual(by_model['independent-model']['knownSubtotal'], '0.01')
+            self.assertTrue(by_model['independent-model']['additive'])
+            self.assertIsNone(by_model['child-model']['knownSubtotal'])
+            self.assertFalse(by_model['child-model']['additive'])
+
+            for kind, mutate in (
+                ('omit_attributes', lambda p: p['raw'][0]['contextSpans'][0].pop('attributes')),
+                ('null_attributes', lambda p: p['raw'][0]['contextSpans'][0].__setitem__('attributes', None)),
+                ('omit_resource_attributes', lambda p: p['raw'][0]['contextSpans'][0].pop('resource_attributes')),
+                ('null_resource_attributes', lambda p: p['raw'][0]['contextSpans'][0].__setitem__('resource_attributes', None)),
+                ('raw_omit_attributes', lambda p: p['raw'][0]['spans'][0].pop('attributes')),
+                ('raw_null_attributes', lambda p: p['raw'][0]['spans'][0].__setitem__('attributes', None)),
+                ('raw_omit_parent_span_id', lambda p: p['raw'][0]['spans'][0].pop('parent_span_id')),
+                ('raw_null_parent_span_id', lambda p: p['raw'][0]['spans'][0].__setitem__('parent_span_id', None)),
+            ):
+                with self.subTest(window='child', scope=label, mutation=kind):
+                    bad = deepcopy(valid)
+                    mutate(bad)
+                    self.get.side_effect = [response(json.dumps(bad).encode())]
+                    res = self.client.get(
+                        self.base + '/inventory',
+                        {'from': str(self.t_ms), 'to': str(self.u_ms), **scope_params},
+                    )
+                    self.assertEqual(res.status_code, 422, (label, kind, res.data))
+                    self.assertEqual(res.data['code'], 3035)
+                    self.assertIsNone(res.data.get('data'))
+
+            # Explicit empty attributes ({}) + explicit root parent_span_id ("") remain valid (200).
+            with self.subTest(window='child', scope=label, control='explicit_empty_root_and_attrs'):
+                empty_root_attrs = deepcopy(valid)
+                self.assertEqual(empty_root_attrs['raw'][0]['contextSpans'][0]['parent_span_id'], '')
+                empty_root_attrs['raw'][0]['contextSpans'][0]['attributes'] = {}
+                self.get.side_effect = [response(json.dumps(empty_root_attrs).encode())]
+                res = self.client.get(
+                    self.base + '/inventory',
+                    {'from': str(self.t_ms), 'to': str(self.u_ms), **scope_params},
+                )
+                self.assertEqual(res.status_code, 200, (label, res.data))
+                cov = res.data['data']['costCoverage']
+                self.assertEqual((cov['billableCalls'], cov['knownSubtotal'], cov['additive']), (2, '0.02', True))
+                by_model = {row['model']: row['costCoverage'] for row in res.data['data']['models']}
+                self.assertEqual(by_model['independent-model']['knownSubtotal'], '0.01')
+                self.assertEqual(by_model['child-model']['knownSubtotal'], '0.01')
+
+    def test_invalid_calendar_date_in_context_spans_and_timestamp_ns_fails_closed(self):
+        from apps.core.trace_query.semantics.observations import timestamp_ns
+
+        for invalid_value in (
+            '2026-02-31T12:00:00Z',
+            '2026-01-01T25:00:00Z',
+            '2026-01-01T12:00:00+25:00',
+            '0001-01-01T00:00:00+05:00',
+        ):
+            with self.subTest(timestamp_ns_invalid=invalid_value):
+                self.assertIsNone(timestamp_ns(invalid_value))
+        self.assertIsInstance(timestamp_ns('2026-02-28T12:00:00Z'), int)
+
+        traces = self._option_a_traces()
+        for label, mode, scope_params in (
+            ('metrics', 'metrics', {}),
+            ('mixed', 'mixed', {'agent_uuid': self.agent.uuid}),
+        ):
+            valid = self._build_wire_payload(
+                all_traces=traces,
+                lower=self.t_ms,
+                upper=self.u_ms,
+                mode=mode,
+                agent_uuid=scope_params.get('agent_uuid', ''),
+                projected_ids=frozenset({'traceB'}),
+            )
+            self.get.side_effect = [response(json.dumps(valid).encode())]
+            ok = self.client.get(
+                self.base + '/inventory',
+                {'from': str(self.t_ms), 'to': str(self.u_ms), **scope_params},
+            )
+            self.assertEqual(ok.status_code, 200, (label, ok.data))
+
+            for field in ('start_time_unix_nano', 'end_time_unix_nano'):
+                with self.subTest(contract=label, field=field):
+                    bad = deepcopy(valid)
+                    bad['raw'][0]['contextSpans'][0][field] = '2026-02-31T12:00:00Z'
+                    self.get.side_effect = [response(json.dumps(bad).encode())]
+                    res = self.client.get(
+                        self.base + '/inventory',
+                        {'from': str(self.t_ms), 'to': str(self.u_ms), **scope_params},
+                    )
+                    self.assertEqual(res.status_code, 422, (label, field, res.data))
+                    self.assertEqual(res.data['code'], 3035)
+                    self.assertIsNone(res.data.get('data'))
