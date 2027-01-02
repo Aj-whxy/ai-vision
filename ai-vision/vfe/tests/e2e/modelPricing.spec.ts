@@ -2180,11 +2180,17 @@ async function deletePreviewFixturePage(
     language?: string
     search?: Record<string, string>
     initialRules?: PricingRule[]
-    onPreview?: (args: { ruleId: string; url: URL; attempt: number }) => {
-      status?: number
-      headers?: Record<string, string>
-      body: unknown
-    }
+    onPreview?: (args: { ruleId: string; url: URL; attempt: number }) =>
+      | {
+          status?: number
+          headers?: Record<string, string>
+          body: unknown
+        }
+      | Promise<{
+          status?: number
+          headers?: Record<string, string>
+          body: unknown
+        }>
     onDelete?: (args: {
       ruleId: string
       token: string | undefined
@@ -2324,7 +2330,7 @@ async function deletePreviewFixturePage(
       previewRequests.push(url)
       const attempt = previewRequests.length
       if (options.onPreview) {
-        const res = options.onPreview({ ruleId, url, attempt })
+        const res = await options.onPreview({ ruleId, url, attempt })
         return route.fulfill({
           status: res.status ?? 200,
           headers: res.headers,
@@ -3103,4 +3109,394 @@ test("delete preview localizes reported fallback target without catalog suffix, 
   await agentError.getByRole("button", { name: "View all Agents" }).click()
   await expect(dialog.locator("[data-delete-preview-impact]")).toBeVisible()
   await expect(dialog.getByTestId("pricing-delete-confirm")).toBeEnabled()
+})
+
+test("unapplied time-range edits keep Delete disabled across edits and Agent switches until applied or restored", async ({
+  page,
+}) => {
+  const fixture = await deletePreviewFixturePage(page, {
+    search: {
+      from: "2026-11-10T00:00:00.000Z",
+      to: "2026-12-10T00:00:00.000Z",
+    },
+    onPreview: ({ ruleId, url }) => {
+      const rule = fixture.rules().find((entry) => entry.uuid === ruleId)!
+      const fromParam = url.searchParams.get("from") ?? ""
+      const agentUuid = url.searchParams.get("agent_uuid")
+      const isOct = fromParam.startsWith("2026-10")
+      return {
+        body: {
+          code: 0,
+          message: "success",
+          data: makeNovDecPreview(rule, {
+            previewToken: isOct
+              ? `tok-oct-${agentUuid ?? "space"}`
+              : `tok-novdec-${agentUuid ?? "space"}`,
+            scope: {
+              deletionScope: "space",
+              agentUuid,
+              agentName: agentUuid ? "Alpha Planner" : null,
+              agentProduct: agentUuid ? "Claude Code" : null,
+            },
+            ...(agentUuid ? { agents: [] } : {}),
+          }),
+        },
+      }
+    },
+  })
+
+  await page
+    .getByRole("button", { name: "Delete rule for atlas-v1" })
+    .first()
+    .click()
+  const dialog = page.getByRole("dialog")
+  const confirm = dialog.getByTestId("pricing-delete-confirm")
+  await expect(confirm).toBeEnabled()
+
+  // 1) Edit start to Oct 10 (over 31 days from Dec 10) and click Apply range -> error disables Delete
+  await dialog.locator("#delete-preview-from").fill("2026-10-10T00:00")
+  await dialog.getByRole("button", { name: "Apply range" }).click()
+  await expect(
+    dialog.locator("[data-delete-preview-range-error]")
+  ).toBeVisible()
+  await expect(confirm).toBeDisabled()
+
+  // 2) Edit end to Oct 30 WITHOUT clicking Apply range -> rangeError clears,
+  //    but unapplied-range notice appears and Delete MUST remain disabled.
+  await dialog.locator("#delete-preview-to").fill("2026-10-30T00:00")
+  await expect(dialog.locator("[data-delete-preview-range-error]")).toHaveCount(
+    0
+  )
+  await expect(
+    dialog.locator("[data-delete-preview-unapplied-range]")
+  ).toBeVisible()
+  await expect(confirm).toBeDisabled()
+
+  // 3) Switch Agent while dates are still unapplied -> queries still run on activeWindow,
+  //    Delete MUST stay disabled and no DELETE request is sent.
+  const requestsBeforeAgent = fixture.previewRequests.length
+  await dialog.locator("#delete-preview-agent").selectOption("agent-alpha")
+  await expect
+    .poll(() => fixture.previewRequests.length)
+    .toBeGreaterThan(requestsBeforeAgent)
+  await expect(
+    dialog.locator("[data-delete-preview-unapplied-range]")
+  ).toBeVisible()
+  await expect(confirm).toBeDisabled()
+  expect(fixture.deleteRequests).toHaveLength(0)
+
+  // 4) Clicking Apply range previews Oct 10–Oct 30 and re-enables Delete only after that response arrives
+  const requestsBeforeApply = fixture.previewRequests.length
+  await dialog.getByRole("button", { name: "Apply range" }).click()
+  await expect
+    .poll(() => fixture.previewRequests.length)
+    .toBeGreaterThan(requestsBeforeApply)
+  expect(fixture.previewRequests.at(-1)?.searchParams.get("from")).toMatch(
+    /^2026-10-10/
+  )
+  await expect(
+    dialog.locator("[data-delete-preview-unapplied-range]")
+  ).toHaveCount(0)
+  await expect(confirm).toBeEnabled()
+
+  // 5) Editing again disables Delete; clicking Restore applied dates restores inputs and re-enables Delete
+  await dialog.locator("#delete-preview-to").fill("2026-10-29T00:00")
+  await expect(confirm).toBeDisabled()
+  await dialog
+    .locator("[data-delete-preview-unapplied-range]")
+    .getByRole("button", { name: "Restore applied dates" })
+    .click()
+  await expect(dialog.locator("#delete-preview-to")).toHaveValue(
+    "2026-10-30T00:00"
+  )
+  await expect(confirm).toBeEnabled()
+  expect(fixture.deleteRequests).toHaveLength(0)
+})
+
+test("overall summary switches explicitly between Space-wide and selected-Agent labels when filtering by Agent", async ({
+  page,
+}) => {
+  const fixture = await deletePreviewFixturePage(page, {
+    onPreview: ({ ruleId, url }) => {
+      const rule = fixture.rules().find((entry) => entry.uuid === ruleId)!
+      const agentUuid = url.searchParams.get("agent_uuid")
+      const base = makeNovDecPreview(rule)
+      const modelCov: CostCoverage = {
+        ...base.impact!.before,
+        billableCalls: 1,
+        knownCostCalls: 1,
+        manualCalls: 1,
+        knownSubtotal: "0.005",
+      }
+      if (agentUuid === "agent-alpha") {
+        const agentOverallBefore: CostCoverage = {
+          ...modelCov,
+          billableCalls: 2,
+          knownCostCalls: 2,
+          knownSubtotal: "0.010",
+        }
+        const agentOverallAfter: CostCoverage = {
+          ...modelCov,
+          billableCalls: 2,
+          knownCostCalls: 2,
+          knownSubtotal: "0.009",
+        }
+        return {
+          body: {
+            code: 0,
+            message: "success",
+            data: {
+              ...base,
+              scope: {
+                deletionScope: "space",
+                agentUuid: "agent-alpha",
+                agentName: "Alpha Planner",
+                agentProduct: "Claude Code",
+              },
+              impact: {
+                ...base.impact!,
+                billableCalls: 1,
+                affectedCalls: 1,
+                before: modelCov,
+                after: { ...modelCov, knownSubtotal: "0.004" },
+              },
+              overall: {
+                before: agentOverallBefore,
+                after: agentOverallAfter,
+                paired: {
+                  ...base.overall!.paired,
+                  billableCalls: 2,
+                  pairedCalls: 2,
+                  unpairedBeforeOnlyCalls: 0,
+                  beforeSubtotal: "0.010",
+                  afterSubtotal: "0.009",
+                  delta: "-0.001",
+                },
+              },
+              agents: [],
+            },
+          },
+        }
+      }
+      const spaceOverallBefore: CostCoverage = {
+        ...modelCov,
+        billableCalls: 3,
+        knownCostCalls: 3,
+        knownSubtotal: "0.030",
+      }
+      const spaceOverallAfter: CostCoverage = {
+        ...modelCov,
+        billableCalls: 3,
+        knownCostCalls: 3,
+        knownSubtotal: "0.020",
+      }
+      return {
+        body: {
+          code: 0,
+          message: "success",
+          data: {
+            ...base,
+            impact: {
+              ...base.impact!,
+              billableCalls: 1,
+              affectedCalls: 1,
+              before: modelCov,
+              after: { ...modelCov, knownSubtotal: "0.004" },
+            },
+            overall: {
+              before: spaceOverallBefore,
+              after: spaceOverallAfter,
+              paired: {
+                ...base.overall!.paired,
+                billableCalls: 3,
+                pairedCalls: 3,
+                unpairedBeforeOnlyCalls: 0,
+                beforeSubtotal: "0.030",
+                afterSubtotal: "0.020",
+                delta: "-0.010",
+              },
+            },
+          },
+        },
+      }
+    },
+  })
+
+  await page
+    .getByRole("button", { name: "Delete rule for atlas-v1" })
+    .first()
+    .click()
+  const dialog = page.getByRole("dialog")
+  const overall = dialog.locator("[data-delete-preview-overall]")
+
+  // Space-wide view
+  await expect(overall.locator("summary")).toHaveText(
+    "Space-wide overall impact (3 billable calls)"
+  )
+  await overall.locator("summary").click()
+  await expect(overall).toContainText("Space-wide paired delta: USD -0.01")
+
+  // Agent-filtered view must label overall as selected Agent, never Space
+  await dialog.locator("#delete-preview-agent").selectOption("agent-alpha")
+  await expect(overall.locator("summary")).toHaveText(
+    "All models for Alpha Planner (2 billable calls)"
+  )
+  await expect(overall.locator("summary")).not.toContainText("Space")
+  await expect(overall).toContainText(
+    "Paired delta across all models for Alpha Planner: USD -0.001"
+  )
+  await expect(overall).not.toContainText("Space-wide")
+
+  // Clearing back to All Agents restores Space-wide label & totals
+  await dialog.locator("#delete-preview-agent").selectOption("")
+  await expect(overall.locator("summary")).toHaveText(
+    "Space-wide overall impact (3 billable calls)"
+  )
+  await expect(overall).toContainText("Space-wide paired delta: USD -0.01")
+})
+
+test("initial GET delete-preview returning delayed 404 PRICING_RULE_NOT_FOUND stops refetching and refreshes rules list at most once", async ({
+  page,
+}) => {
+  const fixture = await deletePreviewFixturePage(page, {
+    onPreview: async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 60)
+      })
+      return {
+        status: 404,
+        body: {
+          code: 1001,
+          message: "Pricing rule not found",
+          data: { error_key: "PRICING_RULE_NOT_FOUND" },
+        },
+      }
+    },
+  })
+
+  const summaryFetchesBeforeOpen = fixture.summaryFetches()
+  await page
+    .getByRole("button", { name: "Delete rule for atlas-v1" })
+    .first()
+    .click()
+  const dialog = page.getByRole("dialog")
+
+  await expect(dialog.locator("[data-delete-preview-not-found]")).toBeVisible()
+  await expect(dialog.locator("[data-delete-preview-loading]")).toHaveCount(0)
+  await expect(dialog.getByTestId("pricing-delete-confirm")).toBeDisabled()
+
+  // Leave dialog open and verify no infinite refetch loop occurs
+  await page.waitForTimeout(450)
+  expect(fixture.previewRequests).toHaveLength(1)
+  expect(
+    fixture.summaryFetches() - summaryFetchesBeforeOpen
+  ).toBeLessThanOrEqual(1)
+  expect(fixture.deleteRequests).toHaveLength(0)
+
+  await dialog.getByTestId("pricing-delete-cancel").click()
+  await expect(dialog).toHaveCount(0)
+})
+
+test("dual-source Agent with complete=false and affectedCalls=0 warns about omitted external source and Agent instead of claiming zero Space impact", async ({
+  page,
+}) => {
+  const fixture = await deletePreviewFixturePage(page, {
+    onPreview: ({ ruleId }) => {
+      const rule = fixture.rules().find((entry) => entry.uuid === ruleId)!
+      const base = makeNovDecPreview(rule)
+      const emptyCov: CostCoverage = {
+        ...base.impact!.before,
+        billableCalls: 0,
+        knownCostCalls: 0,
+        manualCalls: 0,
+        unknownCalls: 0,
+        knownSubtotal: null,
+      }
+      return {
+        body: {
+          code: 0,
+          message: "success",
+          data: {
+            ...base,
+            scope: {
+              deletionScope: "space",
+              agentUuid: "agent-c",
+              agentName: "Agent C",
+              agentProduct: "Langfuse",
+            },
+            coverage: {
+              telemetryEvaluated: true,
+              complete: false,
+              provider: "signoz",
+              partialReasons: ["unsupported_external_sources"],
+              unsupportedSources: [
+                {
+                  sourceSystem: "langfuse",
+                  agentCount: 1,
+                  agents: [
+                    {
+                      uuid: "agent-c",
+                      name: "Agent C",
+                      agentProduct: "Langfuse",
+                    },
+                  ],
+                  spaceBinding: false,
+                },
+              ],
+            },
+            impact: {
+              billableCalls: 0,
+              affectedCalls: 0,
+              unaffectedCalls: 0,
+              fallbackCalls: 0,
+              newlyUnpricedCalls: 0,
+              newlyPricedCalls: 0,
+              otherChangedCalls: 0,
+              firstAffectedAt: null,
+              lastAffectedAt: null,
+              fallbackTargets: [],
+              newlyUnpricedReasons: {},
+              before: emptyCov,
+              after: emptyCov,
+              paired: {
+                billableCalls: 0,
+                pairedCalls: 0,
+                unpairedBeforeOnlyCalls: 0,
+                unpairedAfterOnlyCalls: 0,
+                unpairedBothCalls: 0,
+                currency: "USD",
+                additive: true,
+                ownershipReason: null,
+                beforeSubtotal: null,
+                afterSubtotal: null,
+                delta: null,
+              },
+            },
+            overall: null,
+            agents: [],
+          },
+        },
+      }
+    },
+  })
+
+  await page
+    .getByRole("button", { name: "Delete rule for atlas-v1" })
+    .first()
+    .click()
+  const dialog = page.getByRole("dialog")
+
+  const partialBanner = dialog.locator("[data-delete-preview-partial-warning]")
+  await expect(partialBanner).toBeVisible()
+  await expect(partialBanner).toContainText("langfuse")
+  await expect(partialBanner).toContainText("Agent C")
+
+  const zeroImpactNote = dialog.locator("[data-delete-preview-zero-impact]")
+  await expect(zeroImpactNote).toBeVisible()
+  await expect(zeroImpactNote).toContainText(
+    "Excluded external sources were not evaluated and may still be affected."
+  )
+  await expect(zeroImpactNote).not.toContainText(
+    "No matching calls in this preview window would change"
+  )
 })

@@ -101,6 +101,7 @@ class ModelPricingDeletePreviewTests(TestCase):
 
         self.win_from = _ms("2026-11-10T00:00:00Z")
         self.win_to = _ms("2026-12-10T00:00:00Z")
+        self._orig_collect_traces = SignozTraceProvider.collect_traces
         self.legacy = self.enterContext(
             patch.object(
                 SignozTraceProvider,
@@ -1619,6 +1620,279 @@ class ModelPricingDeletePreviewTests(TestCase):
         self.assertEqual(res_404.status_code, 404, res_404.data)
         self.assertEqual(res_404.data["data"]["error_key"], "PRICING_RULE_NOT_FOUND")
         self.assertEqual(ModelPricingCatalogState.objects.count(), 0)
+
+    def test_dual_source_agent_type_reports_omitted_external_source_at_space_and_agent_scopes(self):
+        from apps.core.trace_query.routing import resolve_trace_route
+
+        rule = self._create_rule(
+            effectiveFrom="2026-11-01T00:00:00Z", rates={"input": "2", "output": "4"}
+        )
+        dual_type = AgentTypeConfig.objects.create(
+            agent_name="dual_source_agent",
+            agent_product="dual_product",
+            category="CUSTOM",
+            setup_mode="LANGFUSE",
+            status=1,
+        )
+        DataSource.objects.create(
+            agent_type=dual_type,
+            datasource_type="traces",
+            source_system="signoz",
+            enabled=1,
+            is_default=0,
+            config={
+                "endpoint": "http://signoz.test",
+                "api_key": "fixture-key",
+                "agent_product_filter": "dual_product",
+            },
+        )
+        DataSource.objects.create(
+            agent_type=dual_type,
+            datasource_type="traces",
+            source_system="langfuse",
+            enabled=1,
+            is_default=1,
+            config={"endpoint": "http://langfuse.test"},
+        )
+        agent_c = create_test_agent(
+            space=self.space,
+            agent_type=dual_type,
+            agent_product="dual_product",
+            name="Agent C",
+            status=1,
+        )
+
+        # Also add an external-only Agent to verify external-only semantics remain unchanged.
+        ext_only_type = AgentTypeConfig.objects.create(
+            agent_name="ext_only_agent",
+            agent_product="ext_only_product",
+            category="CUSTOM",
+            setup_mode="LANGFUSE",
+            status=1,
+        )
+        DataSource.objects.create(
+            agent_type=ext_only_type,
+            datasource_type="traces",
+            source_system="langfuse",
+            enabled=1,
+            is_default=1,
+            config={"endpoint": "http://langfuse.test"},
+        )
+        ext_only_agent = create_test_agent(
+            space=self.space,
+            agent_type=ext_only_type,
+            agent_product="ext_only_product",
+            name="External Only",
+            status=1,
+        )
+
+        # Confirm Agent C's default trace route is external langfuse, and no Space binding exists.
+        route_system, _ = resolve_trace_route(self.space, agent_product=agent_c.agent_product)
+        self.assertEqual(route_system, "langfuse")
+        self.assertFalse(SpaceObservationProject.objects.filter(space=self.space).exists())
+
+        # 1) Space scope with 0 SigNoz spans -> telemetryEvaluated=True, complete=False, includes Agent C & langfuse.
+        self.get.side_effect = [response(json.dumps(self._raw_window_payload([])).encode())]
+        res_space = self._preview(rule.uuid)
+        self.assertEqual(res_space.status_code, 200, res_space.data)
+        cov_space = res_space.data["data"]["coverage"]
+        self.assertTrue(cov_space["telemetryEvaluated"])
+        self.assertFalse(cov_space["complete"])
+        self.assertEqual(cov_space["partialReasons"], ["unsupported_external_sources"])
+        self.assertEqual(len(cov_space["unsupportedSources"]), 1)
+        self.assertEqual(cov_space["unsupportedSources"][0]["sourceSystem"], "langfuse")
+        self.assertFalse(cov_space["unsupportedSources"][0]["spaceBinding"])
+        self.assertEqual(
+            [a["uuid"] for a in cov_space["unsupportedSources"][0]["agents"]],
+            [agent_c.uuid, ext_only_agent.uuid],
+        )
+
+        # 2) Agent C scope -> telemetryEvaluated=True, complete=False, unsupportedSources identifies langfuse + Agent C.
+        self.get.side_effect = [
+            response(
+                json.dumps(
+                    self._raw_window_payload(
+                        [], agent_uuid=agent_c.uuid, agent_product="dual_product"
+                    )
+                ).encode()
+            )
+        ]
+        res_c = self._preview(
+            rule.uuid,
+            {"from": str(self.win_from), "to": str(self.win_to), "agent_uuid": agent_c.uuid},
+        )
+        self.assertEqual(res_c.status_code, 200, res_c.data)
+        cov_c = res_c.data["data"]["coverage"]
+        self.assertTrue(cov_c["telemetryEvaluated"])
+        self.assertFalse(cov_c["complete"])
+        self.assertEqual(cov_c["partialReasons"], ["unsupported_external_sources"])
+        self.assertEqual(
+            cov_c["unsupportedSources"],
+            [
+                {
+                    "sourceSystem": "langfuse",
+                    "agentCount": 1,
+                    "agents": [
+                        {
+                            "uuid": agent_c.uuid,
+                            "name": "Agent C",
+                            "agentProduct": "dual_product",
+                        }
+                    ],
+                    "spaceBinding": False,
+                }
+            ],
+        )
+        self.assertEqual(res_c.data["data"]["impact"]["affectedCalls"], 0)
+
+        # 3) Pure SigNoz-backed Langfuse Agent (self.agent) -> complete=True, unsupportedSources=[].
+        self.get.side_effect = [
+            response(
+                json.dumps(
+                    self._raw_window_payload(
+                        [], agent_uuid=self.agent.uuid, agent_product="langfuse"
+                    )
+                ).encode()
+            )
+        ]
+        res_pure = self._preview(
+            rule.uuid,
+            {"from": str(self.win_from), "to": str(self.win_to), "agent_uuid": self.agent.uuid},
+        )
+        self.assertEqual(res_pure.status_code, 200, res_pure.data)
+        cov_pure = res_pure.data["data"]["coverage"]
+        self.assertTrue(cov_pure["telemetryEvaluated"])
+        self.assertTrue(cov_pure["complete"])
+        self.assertEqual(cov_pure["partialReasons"], [])
+        self.assertEqual(cov_pure["unsupportedSources"], [])
+
+        # 4) External-only Agent -> telemetryEvaluated=False, impact=None, unsupportedSources lists External Only.
+        self.get.reset_mock()
+        res_ext = self._preview(
+            rule.uuid,
+            {"from": str(self.win_from), "to": str(self.win_to), "agent_uuid": ext_only_agent.uuid},
+        )
+        self.assertEqual(res_ext.status_code, 200, res_ext.data)
+        self.get.assert_not_called()
+        self.assertFalse(res_ext.data["data"]["coverage"]["telemetryEvaluated"])
+        self.assertIsNone(res_ext.data["data"]["impact"])
+        self.assertEqual(
+            res_ext.data["data"]["coverage"]["partialReasons"],
+            ["unsupported_external_source_selected"],
+        )
+        self.assertEqual(
+            res_ext.data["data"]["coverage"]["unsupportedSources"],
+            [
+                {
+                    "sourceSystem": "langfuse",
+                    "agentCount": 1,
+                    "agents": [
+                        {
+                            "uuid": ext_only_agent.uuid,
+                            "name": "External Only",
+                            "agentProduct": "ext_only_product",
+                        }
+                    ],
+                    "spaceBinding": False,
+                }
+            ],
+        )
+
+    def test_mixed_int_and_str_legacy_versions_normalize_and_sort_cleanly(self):
+        rule = self._create_rule(
+            provider="legacy-mix",
+            model="mix-model",
+            effectiveFrom="2026-11-01T00:00:00Z",
+            rates={"input": "10", "output": "20"},
+        )
+        t_nov = _ms("2026-11-15T00:00:00Z")
+        t_dec = _ms("2026-12-05T00:00:00Z")
+        traces = [
+            (
+                "t-mix-1",
+                [self._make_span("t-mix-1", "s1", t_nov, provider="legacy-mix", model="mix-model")],
+            ),
+            (
+                "t-mix-2",
+                [self._make_span("t-mix-2", "s2", t_dec, provider="legacy-mix", model="mix-model")],
+            ),
+        ]
+        legacy_prices = [
+            {
+                "provider": "legacy-mix",
+                "model": "mix-model",
+                "input": "1",
+                "output": "2",
+                "unitTokens": 1000000,
+                "version": 1,
+                "effectiveFrom": "2026-11-01T00:00:00Z",
+            },
+            {
+                "provider": "legacy-mix",
+                "model": "mix-model",
+                "input": "3",
+                "output": "4",
+                "unitTokens": 1000000,
+                "version": "v2",
+                "effectiveFrom": "2026-12-01T00:00:00Z",
+            },
+        ]
+        with override_settings(AIVISION_MODEL_PRICES=legacy_prices):
+            self.get.side_effect = [response(json.dumps(self._raw_window_payload(traces)).encode())]
+            res = self._preview(rule.uuid)
+        self.assertEqual(res.status_code, 200, res.data)
+        imp = res.data["data"]["impact"]
+        self.assertEqual(imp["fallbackCalls"], 2)
+        self.assertEqual(
+            imp["fallbackTargets"],
+            [
+                {
+                    "pricingSource": "manual",
+                    "version": "1",
+                    "effectiveFrom": "2026-11-01T00:00:00Z",
+                    "calls": 1,
+                },
+                {
+                    "pricingSource": "manual",
+                    "version": "v2",
+                    "effectiveFrom": "2026-12-01T00:00:00Z",
+                    "calls": 1,
+                },
+            ],
+        )
+        # Before: 2 * (10+20)/1000 = 0.06. After: (1+2)/1000 + (3+4)/1000 = 0.003 + 0.007 = 0.01. Delta: -0.05.
+        self.assertEqual(imp["paired"]["beforeSubtotal"], "0.06")
+        self.assertEqual(imp["paired"]["afterSubtotal"], "0.01")
+        self.assertEqual(imp["paired"]["delta"], "-0.05")
+
+    def test_legacy_collect_traces_scan_limit_maps_to_413_3036_capacity_error(self):
+        rule = self._create_rule()
+        self.get.side_effect = [
+            response(json.dumps({"supported": False, "reason": "window unavailable"}).encode()),
+            response(
+                json.dumps(
+                    {
+                        "data": [],
+                        "meta": {
+                            "page": 1,
+                            "limit": 200,
+                            "totalItems": 10001,
+                            "totalPages": 51,
+                        },
+                    }
+                ).encode()
+            ),
+        ]
+        with patch.object(SignozTraceProvider, "collect_traces", self._orig_collect_traces):
+            res = self._preview(rule.uuid)
+        self.assertEqual(res.status_code, 413, res.data)
+        self.assertEqual(res.data["code"], 3036)
+        self.assertEqual(
+            res.data["data"],
+            {"limit_traces": 10000, "reason": "window_source_limit"},
+        )
+        self.assertNotIn("previewToken", res.data["data"])
+        self.assertNotIn("impact", res.data["data"])
 
 
 @override_settings(AIVISION_MODEL_PRICES=[])

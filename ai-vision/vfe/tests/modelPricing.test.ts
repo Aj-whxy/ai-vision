@@ -13,6 +13,7 @@ import {
   pricingNeedsAttention,
 } from "../src/features/model-pricing/presentation.ts"
 import {
+  areLocalInputsMatchingWindow,
   buildDeletePreviewPresetWindow,
   formatMonetarySubtotal,
   formatSignedMonetaryDelta,
@@ -1032,6 +1033,58 @@ test("delete preview presets and local datetime range validation enforce order a
   assert.equal(validRange.valid, true)
   if (validRange.valid) {
     assert.equal(isValidBoundedDeletePreviewWindow(validRange), true)
+    assert.equal(
+      areLocalInputsMatchingWindow("2026-11-15T08:00", "2026-12-15T08:00", {
+        from: validRange.from,
+        to: validRange.to,
+      }),
+      true
+    )
+    assert.equal(
+      areLocalInputsMatchingWindow(
+        "2026-11-15T08:00:00",
+        "2026-12-15T08:00:00",
+        {
+          from: validRange.from,
+          to: validRange.to,
+        }
+      ),
+      true
+    )
+    assert.equal(
+      areLocalInputsMatchingWindow("2026-10-10T08:00", "2026-10-30T08:00", {
+        from: validRange.from,
+        to: validRange.to,
+      }),
+      false
+    )
+  }
+})
+
+test("invalidateModelPricingQueries can skip delete-preview queries when handling a missing rule", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { staleTime: 30_000, retry: false } },
+  })
+  const summaryKey = ["model-pricing", "space-a"]
+  const previewKey = ["model-pricing-delete-preview", "space-a", "rule-gone"]
+  try {
+    client.setQueryData(summaryKey, { rules: [] })
+    client.setQueryData(previewKey, null)
+    const { invalidateModelPricingQueries } = nativeUiHarness().load<{
+      invalidateModelPricingQueries: (
+        client: InstanceType<typeof QueryClient>,
+        spaceId: string,
+        scope?: "space" | "global",
+        options?: { includeDeletePreview?: boolean }
+      ) => Promise<void>
+    }>("features/model-pricing/pricingQueryInvalidation.ts")
+    await invalidateModelPricingQueries(client, "space-a", "space", {
+      includeDeletePreview: false,
+    })
+    assert.equal(client.getQueryState(summaryKey)?.isInvalidated, true)
+    assert.equal(client.getQueryState(previewKey)?.isInvalidated, false)
+  } finally {
+    client.clear()
   }
 })
 

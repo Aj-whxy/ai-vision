@@ -35,13 +35,17 @@ const sharedDetails = new Set([
 export async function invalidateModelPricingQueries(
   client: QueryClient,
   spaceId: string,
-  scope: "space" | "global" = "space"
+  scope: "space" | "global" = "space",
+  options?: { includeDeletePreview?: boolean }
 ) {
   if (!spaceId) return
+  const includeDeletePreview = options?.includeDeletePreview ?? true
   const filters = {
     predicate: ({ queryKey }: { queryKey: readonly unknown[] }) => {
       const kind = queryKey[0]
       if (typeof kind !== "string") return false
+      if (!includeDeletePreview && kind === PRICING_DELETE_PREVIEW_QUERY)
+        return false
       const position = spacePositions.get(kind)
       if (scope === "global")
         return position !== undefined || sharedDetails.has(kind)

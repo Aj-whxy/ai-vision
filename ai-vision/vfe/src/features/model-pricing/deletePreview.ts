@@ -132,6 +132,28 @@ export function windowToLocalDateTimeInputs(window: DeletePreviewWindow): {
   }
 }
 
+export function areLocalInputsMatchingWindow(
+  fromInput: string,
+  toInput: string,
+  window: DeletePreviewWindow
+): boolean {
+  const applied = windowToLocalDateTimeInputs(window)
+  if (fromInput === applied.fromInput && toInput === applied.toInput) {
+    return true
+  }
+  const fromResolved = resolveLocalDateTimeInput(fromInput)
+  const toResolved = resolveLocalDateTimeInput(toInput)
+  const appliedFrom = resolveLocalDateTimeInput(applied.fromInput)
+  const appliedTo = resolveLocalDateTimeInput(applied.toInput)
+  if (!fromResolved || !toResolved || !appliedFrom || !appliedTo) {
+    return false
+  }
+  return (
+    fromResolved.date.getTime() === appliedFrom.date.getTime() &&
+    toResolved.date.getTime() === appliedTo.date.getTime()
+  )
+}
+
 export function validateDeletePreviewLocalRange(
   fromInput: string,
   toInput: string,

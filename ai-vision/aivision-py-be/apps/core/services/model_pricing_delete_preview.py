@@ -385,23 +385,32 @@ def _inspect_space_sources(
         if is_demo and requested_agent_uuid != demo_uuid:
             continue
         has_signoz = "signoz" in systems
+        external_systems = sorted(systems - {"signoz"})
         if has_signoz:
             source_system: str | None = "signoz"
             supported = True
         elif ds_list:
             source_system = ds_list[0].source_system
             supported = False
-            if not is_demo and source_system:
-                unsupported_agents_by_source[source_system].append(
-                    {
-                        "uuid": agent.uuid,
-                        "name": _agent_display_name(agent),
-                        "agentProduct": agent.agent_product,
-                    }
-                )
         else:
             source_system = None
             supported = False
+
+        include_external_for_scope = (
+            requested_agent_uuid is None or agent.uuid == requested_agent_uuid
+        )
+        if (
+            external_systems
+            and include_external_for_scope
+            and (not is_demo or requested_agent_uuid == demo_uuid)
+        ):
+            agent_entry = {
+                "uuid": agent.uuid,
+                "name": _agent_display_name(agent),
+                "agentProduct": agent.agent_product,
+            }
+            for ext_system in external_systems:
+                unsupported_agents_by_source[ext_system].append(agent_entry)
 
         available_agents.append(
             {
@@ -487,6 +496,13 @@ def _format_decimal(value: Decimal) -> str:
     if normalized == 0:
         return "0"
     return format(normalized, "f")
+
+
+def _optional_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    return text if text != "" else None
 
 
 def _canonical_cost_tuple(cost: dict[str, Any]) -> tuple[Any, ...]:
@@ -625,18 +641,22 @@ def _classify_target_pairs(
             after_source = (
                 "reported"
                 if a_cost.get("source") == "reported"
-                else (a_cost.get("pricingSource") or "manual")
+                else (_optional_text(a_cost.get("pricingSource")) or "manual")
             )
             target_key = (
                 after_source,
-                a_cost.get("pricingVersion"),
-                a_cost.get("pricingEffectiveFrom"),
+                _optional_text(a_cost.get("pricingVersion")),
+                _optional_text(a_cost.get("pricingEffectiveFrom")),
             )
             fallback_counts[target_key] += 1
         elif b_amt is not None and a_amt is None:
             newly_unpriced += 1
             after_is_usd = a_cost.get("currency", "USD") == "USD"
-            reason = (a_cost.get("reason") or "cost_missing") if after_is_usd else "unsupported_currency"
+            reason = (
+                (_optional_text(a_cost.get("reason")) or "cost_missing")
+                if after_is_usd
+                else "unsupported_currency"
+            )
             newly_unpriced_reasons[reason] += 1
         elif b_amt is None and a_amt is not None:
             newly_priced += 1
@@ -708,7 +728,17 @@ def _read_raw_evidence(
             )
         return selected_details, unverified_trace_ids
 
-    collected = provider.collect_traces(query, _prices=prices_before)
+    try:
+        collected = provider.collect_traces(query, _prices=prices_before)
+    except TraceQueryServiceError as exc:
+        if exc.code == 3027 and "trace scan limit" in exc.message.casefold():
+            raise TraceQueryServiceError(
+                exc.message,
+                3036,
+                reason="window_source_limit",
+                details={"limit_traces": 10000},
+            ) from exc
+        raise
     collected_meta = collected.get("meta") or {}
     if (
         collected_meta.get("complete") is not True

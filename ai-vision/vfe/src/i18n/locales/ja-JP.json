@@ -6574,6 +6574,8 @@
       "fromLabel": "開始日時",
       "toLabel": "終了日時",
       "applyRange": "期間を適用",
+      "unappliedRangeNotice": "期間の入力が変更されています。削除する前に「期間を適用」でプレビューを更新するか、適用済みの期間に戻してください。",
+      "restoreAppliedRange": "適用済みの期間に戻す",
       "rangeErrors": {
         "invalid": "有効な開始日時と終了日時を入力してください。",
         "order": "開始日時は終了日時より前にしてください。",
@@ -6629,6 +6631,7 @@
       },
       "impactSectionTitle": "過去の呼び出しへの影響",
       "noAffectedCalls": "このプレビュー期間内で、このルールを削除しても変更される一致呼び出しはありません。",
+      "noAffectedCallsPartial": "評価対象のテレメトリーデータソースでは、このプレビュー期間内に影響する呼び出しは見つかりませんでした。除外された外部データソースは未評価のため、影響を受ける可能性があります。",
       "stats": {
         "affected": "影響する呼び出し",
         "ofBillable": "課金対象 {{total}} 件中",
@@ -6658,7 +6661,11 @@
       "beforeTitle": "削除前",
       "afterTitle": "削除後",
       "overallSummaryToggle": "スペース全体への影響（課金対象 {{calls}} 件）",
+      "overallSummaryToggleAgent": "{{agent}} の全モデル（課金対象 {{calls}} 件）",
+      "overallSummaryToggleSelectedAgent": "選択した Agent の全モデル（課金対象 {{calls}} 件）",
       "overallPairedDelta": "スペース全体のペア差額：{{delta}}",
+      "overallPairedDeltaAgent": "{{agent}} の全モデルのペア差額：{{delta}}",
+      "overallPairedDeltaSelectedAgent": "選択した Agent の全モデルのペア差額：{{delta}}",
       "agentsSectionTitle": "Agent 別の影響",
       "agentColumn": "Agent",
       "agentAffectedColumn": "影響 / 総呼び出し",

@@ -6560,6 +6560,8 @@
       "fromLabel": "开始时间",
       "toLabel": "结束时间",
       "applyRange": "应用范围",
+      "unappliedRangeNotice": "时间范围已修改但尚未应用。请先点击“应用范围”预览该时间段，或恢复已应用的起止时间后再删除。",
+      "restoreAppliedRange": "恢复已应用时间",
       "rangeErrors": {
         "invalid": "请输入有效的开始和结束时间。",
         "order": "开始时间必须早于结束时间。",
@@ -6615,6 +6617,7 @@
       },
       "impactSectionTitle": "历史调用影响",
       "noAffectedCalls": "在所选预览时间范围内，删除该规则不会改变任何匹配调用的计费结果。",
+      "noAffectedCallsPartial": "在本次可评估的遥测数据源中，所选时间范围内未发现受影响调用。已排除的外部数据源未经评估，仍可能受到影响。",
       "stats": {
         "affected": "受影响调用",
         "ofBillable": "共 {{total}} 次可计费调用",
@@ -6644,7 +6647,11 @@
       "beforeTitle": "删除前",
       "afterTitle": "删除后",
       "overallSummaryToggle": "空间整体影响（共 {{calls}} 次可计费调用）",
+      "overallSummaryToggleAgent": "{{agent}} 下的全部模型（共 {{calls}} 次可计费调用）",
+      "overallSummaryToggleSelectedAgent": "所选 Agent 下的全部模型（共 {{calls}} 次可计费调用）",
       "overallPairedDelta": "空间整体配对差值：{{delta}}",
+      "overallPairedDeltaAgent": "{{agent}} 全部模型的配对差值：{{delta}}",
+      "overallPairedDeltaSelectedAgent": "所选 Agent 全部模型的配对差值：{{delta}}",
       "agentsSectionTitle": "按 Agent 分布",
       "agentColumn": "Agent",
       "agentAffectedColumn": "受影响 / 总调用",

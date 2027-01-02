@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
 import {
@@ -34,11 +34,13 @@ import {
 } from "./api"
 import { CostSummary } from "./CostSummary"
 import {
+  areLocalInputsMatchingWindow,
   buildDeletePreviewPresetWindow,
   DELETE_PREVIEW_MAX_DAYS,
   DELETE_PREVIEW_PRESETS,
   formatMonetarySubtotal,
   formatSignedMonetaryDelta,
+  isValidBoundedDeletePreviewWindow,
   resolveInitialDeletePreviewWindow,
   validateDeletePreviewLocalRange,
   windowToLocalDateTimeInputs,
@@ -323,7 +325,8 @@ export function PricingRuleDeleteDialog({
   const [rejectedTokens, setRejectedTokens] = useState<ReadonlySet<string>>(
     () => new Set()
   )
-  const [deleteNotFound, setDeleteNotFound] = useState(false)
+  const [missingRule, setMissingRule] = useState(false)
+  const notifiedMissingRuleRef = useRef(false)
   const [deleteError, setDeleteError] = useState<string | null>(null)
 
   const currentQuerySignature = JSON.stringify([
@@ -343,17 +346,26 @@ export function PricingRuleDeleteDialog({
       selectedAgentUuid || null,
       refreshNonce,
     ],
-    queryFn: ({ signal }) =>
-      getPricingRuleDeletePreview(
-        spaceId,
-        rule.uuid,
-        {
-          from: activeWindow.from,
-          to: activeWindow.to,
-          ...(selectedAgentUuid ? { agent_uuid: selectedAgentUuid } : {}),
-        },
-        signal
-      ),
+    queryFn: async ({ signal }) => {
+      try {
+        return await getPricingRuleDeletePreview(
+          spaceId,
+          rule.uuid,
+          {
+            from: activeWindow.from,
+            to: activeWindow.to,
+            ...(selectedAgentUuid ? { agent_uuid: selectedAgentUuid } : {}),
+          },
+          signal
+        )
+      } catch (error) {
+        if (isPricingRuleNotFound(error)) {
+          setMissingRule(true)
+        }
+        throw error
+      }
+    },
+    enabled: !missingRule && isValidBoundedDeletePreviewWindow(activeWindow),
     retry: false,
     staleTime: 0,
     gcTime: 0,
@@ -362,13 +374,15 @@ export function PricingRuleDeleteDialog({
 
   const previewNotFound =
     previewQuery.isError && isPricingRuleNotFound(previewQuery.error)
-  const ruleNotFound = deleteNotFound || previewNotFound
+  const ruleNotFound = missingRule || previewNotFound
 
   useEffect(() => {
-    if (previewNotFound) {
-      void invalidateModelPricingQueries(client, spaceId)
-    }
-  }, [client, previewNotFound, spaceId])
+    if (!ruleNotFound || notifiedMissingRuleRef.current) return
+    notifiedMissingRuleRef.current = true
+    void invalidateModelPricingQueries(client, spaceId, "space", {
+      includeDeletePreview: false,
+    })
+  }, [client, ruleNotFound, spaceId])
 
   const deleteMutation = useMutation({
     mutationFn: ({
@@ -394,8 +408,7 @@ export function PricingRuleDeleteDialog({
       }
       if (isPricingRuleNotFound(error)) {
         setDeleteError(null)
-        setDeleteNotFound(true)
-        void invalidateModelPricingQueries(client, spaceId)
+        setMissingRule(true)
         return
       }
       setDeleteError(t("modelPricing.rules.deleteError"))
@@ -469,13 +482,20 @@ export function PricingRuleDeleteDialog({
       setRangeError(validation.error)
       return
     }
+    const nextWindow = { from: validation.from, to: validation.to }
     setRangeError(null)
     setWasClamped(false)
     setActivePreset(null)
     setDeleteError(null)
     setStalePreviewKey(null)
-    setActiveWindow({ from: validation.from, to: validation.to })
+    setInputs(windowToLocalDateTimeInputs(nextWindow))
+    setActiveWindow(nextWindow)
     setRefreshNonce((current) => current + 1)
+  }
+
+  const restoreAppliedRange = () => {
+    setInputs(windowToLocalDateTimeInputs(activeWindow))
+    setRangeError(null)
   }
 
   const handleSelectAgent = (uuid: string, explicitLabel?: string) => {
@@ -500,6 +520,12 @@ export function PricingRuleDeleteDialog({
     setRefreshNonce((current) => current + 1)
   }
 
+  const hasUnappliedRange = !areLocalInputsMatchingWindow(
+    inputs.fromInput,
+    inputs.toInput,
+    activeWindow
+  )
+
   const canDelete =
     Boolean(currentToken) &&
     !isRejectedToken &&
@@ -508,6 +534,7 @@ export function PricingRuleDeleteDialog({
     !isStale &&
     !ruleNotFound &&
     !rangeError &&
+    !hasUnappliedRange &&
     !deleteMutation.isPending
 
   const availableAgents = preview?.availableAgents ?? []
@@ -515,6 +542,12 @@ export function PricingRuleDeleteDialog({
   const hasSelectedInAvailable =
     !selectedAgentUuid ||
     availableAgents.some((agent) => agent.uuid === selectedAgentUuid)
+
+  const hasUnsupportedExternalSources = Boolean(
+    preview &&
+    (preview.coverage.unsupportedSources.length > 0 ||
+      preview.coverage.partialReasons.includes("unsupported_external_sources"))
+  )
 
   const partialWarningVisible = Boolean(
     preview &&
@@ -725,6 +758,27 @@ export function PricingRuleDeleteDialog({
                 days: maxDays,
               })}
             </p>
+          )}
+
+          {hasUnappliedRange && !rangeError && !ruleNotFound && (
+            <div
+              role="status"
+              data-delete-preview-unapplied-range
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-950 dark:text-amber-200"
+            >
+              <span className="min-w-0 flex-1">
+                {t("modelPricing.deletePreview.unappliedRangeNotice")}
+              </span>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={deleteMutation.isPending}
+                onClick={restoreAppliedRange}
+              >
+                {t("modelPricing.deletePreview.restoreAppliedRange")}
+              </Button>
+            </div>
           )}
 
           {wasClamped && (
@@ -1054,8 +1108,19 @@ export function PricingRuleDeleteDialog({
                   )}
 
                   {preview.impact.affectedCalls === 0 && (
-                    <p className="text-xs text-muted-foreground">
-                      {t("modelPricing.deletePreview.noAffectedCalls")}
+                    <p
+                      data-delete-preview-zero-impact
+                      className={`text-xs ${
+                        hasUnsupportedExternalSources
+                          ? "font-medium text-amber-900 dark:text-amber-200"
+                          : "text-muted-foreground"
+                      }`}
+                    >
+                      {t(
+                        hasUnsupportedExternalSources
+                          ? "modelPricing.deletePreview.noAffectedCallsPartial"
+                          : "modelPricing.deletePreview.noAffectedCalls"
+                      )}
                     </p>
                   )}
 
@@ -1251,52 +1316,91 @@ export function PricingRuleDeleteDialog({
                     </div>
                   </div>
 
-                  {showOverallComparison && preview.overall && (
-                    <details
-                      data-delete-preview-overall
-                      className="rounded-xl border bg-muted/15 p-3 text-xs"
-                    >
-                      <summary className="cursor-pointer rounded-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                        {t("modelPricing.deletePreview.overallSummaryToggle", {
-                          calls:
-                            preview.overall.before.billableCalls.toLocaleString(
-                              locale
-                            ),
-                        })}
-                      </summary>
-                      <div className="mt-3 space-y-3">
-                        <p className="text-muted-foreground tabular-nums">
-                          {t("modelPricing.deletePreview.overallPairedDelta", {
-                            delta:
-                              overallPairedDelta?.formatted ??
-                              t("traceLabels.unknown"),
-                          })}
-                        </p>
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                          <div className="min-w-0 space-y-1.5 rounded-lg border bg-card p-3">
-                            <p className="font-medium text-muted-foreground">
-                              {t("modelPricing.deletePreview.beforeTitle")}
+                  {showOverallComparison &&
+                    preview.overall &&
+                    (() => {
+                      const isAgentScopedOverall = Boolean(
+                        preview.scope.agentUuid
+                      )
+                      const scopedAgentLabel =
+                        preview.scope.agentName || selectedAgentFallbackLabel
+                      const formattedCalls =
+                        preview.overall.before.billableCalls.toLocaleString(
+                          locale
+                        )
+                      const formattedDelta =
+                        overallPairedDelta?.formatted ??
+                        t("traceLabels.unknown")
+                      const summaryLabel = isAgentScopedOverall
+                        ? scopedAgentLabel
+                          ? t(
+                              "modelPricing.deletePreview.overallSummaryToggleAgent",
+                              {
+                                agent: scopedAgentLabel,
+                                calls: formattedCalls,
+                              }
+                            )
+                          : t(
+                              "modelPricing.deletePreview.overallSummaryToggleSelectedAgent",
+                              { calls: formattedCalls }
+                            )
+                        : t("modelPricing.deletePreview.overallSummaryToggle", {
+                            calls: formattedCalls,
+                          })
+                      const pairedDeltaLabel = isAgentScopedOverall
+                        ? scopedAgentLabel
+                          ? t(
+                              "modelPricing.deletePreview.overallPairedDeltaAgent",
+                              {
+                                agent: scopedAgentLabel,
+                                delta: formattedDelta,
+                              }
+                            )
+                          : t(
+                              "modelPricing.deletePreview.overallPairedDeltaSelectedAgent",
+                              { delta: formattedDelta }
+                            )
+                        : t("modelPricing.deletePreview.overallPairedDelta", {
+                            delta: formattedDelta,
+                          })
+                      return (
+                        <details
+                          data-delete-preview-overall
+                          className="rounded-xl border bg-muted/15 p-3 text-xs"
+                        >
+                          <summary className="cursor-pointer rounded-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                            {summaryLabel}
+                          </summary>
+                          <div className="mt-3 space-y-3">
+                            <p className="text-muted-foreground tabular-nums">
+                              {pairedDeltaLabel}
                             </p>
-                            <CostSummary
-                              coverage={preview.overall.before}
-                              compact
-                              showCurrencyNote={false}
-                            />
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                              <div className="min-w-0 space-y-1.5 rounded-lg border bg-card p-3">
+                                <p className="font-medium text-muted-foreground">
+                                  {t("modelPricing.deletePreview.beforeTitle")}
+                                </p>
+                                <CostSummary
+                                  coverage={preview.overall.before}
+                                  compact
+                                  showCurrencyNote={false}
+                                />
+                              </div>
+                              <div className="min-w-0 space-y-1.5 rounded-lg border bg-card p-3">
+                                <p className="font-medium text-muted-foreground">
+                                  {t("modelPricing.deletePreview.afterTitle")}
+                                </p>
+                                <CostSummary
+                                  coverage={preview.overall.after}
+                                  compact
+                                  showCurrencyNote={false}
+                                />
+                              </div>
+                            </div>
                           </div>
-                          <div className="min-w-0 space-y-1.5 rounded-lg border bg-card p-3">
-                            <p className="font-medium text-muted-foreground">
-                              {t("modelPricing.deletePreview.afterTitle")}
-                            </p>
-                            <CostSummary
-                              coverage={preview.overall.after}
-                              compact
-                              showCurrencyNote={false}
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    </details>
-                  )}
+                        </details>
+                      )
+                    })()}
                 </section>
 
                 {/* Per-Agent Breakdown (Space-wide view) */}
